@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
   View,
   Text,
@@ -7,6 +7,7 @@ import {
   TouchableOpacity,
   KeyboardAvoidingView,
   Platform,
+  useWindowDimensions,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -14,134 +15,208 @@ import { useAuth } from '../../context/AuthContext';
 import { CareBridgeLogoIcon } from '../../components/common/Icons';
 import { Colors } from '../../constants/colors';
 import { Button } from '../../components/common/Button';
-import { Input } from '../../components/common/Input';
+import { Input, type InputValidationState } from '../../components/common/Input';
 import { Card } from '../../components/common/Card';
 import type { UserRole } from '../../types';
+import {
+  isPatientAuthRole,
+  validatePatientPassword,
+  type PasswordRuleKey,
+} from '../../utils/passwordValidation';
 import {
   Mail,
   Lock,
   User,
   Phone,
+  MapPin,
+  AlertCircle,
+  Eye,
+  EyeOff,
   Building2,
   Droplet,
   Wind,
   Truck,
   Stethoscope,
-  Eye,
-  EyeOff,
-  AlertCircle,
-  ArrowLeft,
-  CheckCircle2
+  Users,
+  Circle,
+  CheckCircle2,
+  XCircle,
 } from 'lucide-react-native';
+
+const REGISTRATION_ROLES: {
+  id: UserRole;
+  label: string;
+  desc: string;
+  icon: React.ReactNode;
+}[] = [
+  {
+    id: 'patient',
+    label: 'Patient',
+    desc: 'Request emergency resources',
+    icon: <User size={16} color={Colors.primary} />,
+  },
+  {
+    id: 'patientAttendant',
+    label: 'Attendant',
+    desc: 'Manage family cases',
+    icon: <Users size={16} color={Colors.cyan} />,
+  },
+  {
+    id: 'hospital',
+    label: 'Hospital',
+    desc: 'Beds & ICU inventory',
+    icon: <Building2 size={16} color={Colors.navy} />,
+  },
+  {
+    id: 'bloodBank',
+    label: 'Blood Bank',
+    desc: 'Blood stock & dispatch',
+    icon: <Droplet size={16} color={Colors.critical} />,
+  },
+  {
+    id: 'oxygenProvider',
+    label: 'Oxygen Depot',
+    desc: 'Cylinders & supply',
+    icon: <Wind size={16} color={Colors.teal} />,
+  },
+  {
+    id: 'ambulanceProvider',
+    label: 'Ambulance',
+    desc: 'Emergency fleet',
+    icon: <Truck size={16} color={Colors.emergency} />,
+  },
+  {
+    id: 'doctor',
+    label: 'Doctor',
+    desc: 'Attending physician',
+    icon: <Stethoscope size={16} color={Colors.success} />,
+  },
+];
 
 export default function SignupScreen() {
   const router = useRouter();
-  const { signup } = useAuth();
+  const { width: screenWidth } = useWindowDimensions();
+  const { signup, error, clearError } = useAuth();
 
-  const [fullName, setFullName] = useState('');
+  const [selectedRole, setSelectedRole] = useState<UserRole>('patient');
+  const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
+  const [city, setCity] = useState('Hubballi');
+  const [address, setAddress] = useState('');
+  const [licenseNumber, setLicenseNumber] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [selectedRole, setSelectedRole] = useState<Exclude<UserRole, 'admin'>>('patientAttendant');
-  const [hospitalAffiliation, setHospitalAffiliation] = useState('');
-  const [agreeTerms, setAgreeTerms] = useState(false);
-
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-  const [successNotice, setSuccessNotice] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
 
-  const publicRoles: Array<{
-    role: Exclude<UserRole, 'admin'>;
-    title: string;
-    description: string;
-    icon: (color: string) => React.ReactNode;
-  }> = [
-    {
-      role: 'patientAttendant',
-      title: 'Patient Attendant',
-      description: 'Assist family members with bed, blood, oxygen, and ambulance dispatch',
-      icon: (c) => <User size={18} color={c} />,
-    },
-    {
-      role: 'patient',
-      title: 'Patient (Self)',
-      description: 'Request beds, blood, oxygen, or ambulance in an emergency',
-      icon: (c) => <User size={18} color={c} />,
-    },
-    {
-      role: 'hospital',
-      title: 'Hospital Facility',
-      description: 'Manage bed & ICU capacity, review patient admission requests',
-      icon: (c) => <Building2 size={18} color={c} />,
-    },
-    {
-      role: 'bloodBank',
-      title: 'Blood Bank',
-      description: 'Manage blood group stock and fulfill emergency unit requisitions',
-      icon: (c) => <Droplet size={18} color={c} />,
-    },
-    {
-      role: 'oxygenProvider',
-      title: 'Oxygen Depot',
-      description: 'Manage cylinder & concentrator stock and emergency delivery',
-      icon: (c) => <Wind size={18} color={c} />,
-    },
-    {
-      role: 'ambulanceProvider',
-      title: 'Ambulance Service',
-      description: 'Manage emergency fleet and drivers with live telemetry dispatch',
-      icon: (c) => <Truck size={18} color={c} />,
-    },
-    {
-      role: 'doctor',
-      title: 'Physician / Staff',
-      description: 'Hospital doctor viewing assigned cases & clinical notes',
-      icon: (c) => <Stethoscope size={18} color={c} />,
-    },
-  ];
+  // Progressive disclosure state for patient-only password validation
+  const [passwordFocused, setPasswordFocused] = useState(false);
+  const [confirmFocused, setConfirmFocused] = useState(false);
+  const [passwordTouched, setPasswordTouched] = useState(false);
+  const [confirmTouched, setConfirmTouched] = useState(false);
+  const [hasInteractedPassword, setHasInteractedPassword] = useState(false);
+
+  const isPatientRole = isPatientAuthRole(selectedRole);
+  const isProvider = !isPatientRole;
+
+  const patientPasswordValidation = useMemo(
+    () => validatePatientPassword(password, confirmPassword),
+    [password, confirmPassword]
+  );
+
+  const showPatientRequirements =
+    isPatientRole && (passwordFocused || confirmFocused || hasInteractedPassword);
+
+  const isSubmitDisabled =
+    loading || (isPatientRole && !patientPasswordValidation.isValid);
+
+  const passwordBorderState: InputValidationState = useMemo(() => {
+    if (!isPatientRole || !passwordTouched) return 'default';
+    if (patientPasswordValidation.passwordOnlyValid) return 'valid';
+    if (password.length > 12 || /\s/.test(password)) return 'error';
+    return 'warning';
+  }, [isPatientRole, passwordTouched, patientPasswordValidation.passwordOnlyValid, password]);
+
+  const confirmBorderState: InputValidationState = useMemo(() => {
+    if (!isPatientRole || !confirmTouched) return 'default';
+    if (patientPasswordValidation.checks.match) return 'valid';
+    return 'error';
+  }, [isPatientRole, confirmTouched, patientPasswordValidation.checks.match]);
+
+  const getRuleVisualState = (
+    key: PasswordRuleKey,
+    passed: boolean
+  ): 'untouched' | 'passed' | 'failed' => {
+    if (key === 'match') {
+      if (!confirmTouched) return 'untouched';
+      return passed ? 'passed' : 'failed';
+    }
+    if (!passwordTouched) return 'untouched';
+    return passed ? 'passed' : 'failed';
+  };
+
+  const useThreeColumnGrid = screenWidth >= 540;
 
   const handleSignup = async () => {
-    setFormError(null);
-    setSuccessNotice(null);
+    setLocalError(null);
+    clearError();
 
-    if (!fullName.trim()) {
-      setFormError('Please enter your full name or facility title.');
+    if (!displayName.trim()) {
+      setLocalError('Please enter your full name or facility name.');
       return;
     }
     if (!email.trim() || !email.includes('@')) {
-      setFormError('Please enter a valid email address.');
+      setLocalError('Please enter a valid email address.');
       return;
     }
-    if (password.length < 6) {
-      setFormError('Password must be at least 6 characters.');
-      return;
-    }
-    if (password !== confirmPassword) {
-      setFormError('Passwords do not match. Please verify.');
-      return;
-    }
-    if (!agreeTerms) {
-      setFormError('You must agree to the Terms of Service & Privacy Policy.');
-      return;
+
+    if (isPatientRole) {
+      setHasInteractedPassword(true);
+      setPasswordTouched(true);
+      setConfirmTouched(true);
+      if (!patientPasswordValidation.isValid) {
+        setLocalError(
+          patientPasswordValidation.firstError ||
+            'Please ensure your password meets all requirements.'
+        );
+        return;
+      }
+    } else {
+      if (password.length < 6) {
+        setLocalError('Password must be at least 6 characters long.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setLocalError('Passwords do not match. Please verify.');
+        return;
+      }
     }
 
     setLoading(true);
-    const result = await signup({
+    const res = await signup({
       email: email.trim(),
       pass: password,
-      displayName: fullName.trim(),
+      confirmPassword,
+      displayName: displayName.trim(),
       role: selectedRole,
       phone: phone.trim(),
-      hospitalAffiliation: hospitalAffiliation.trim(),
+      city: city.trim() || 'Hubballi',
+      state: 'Karnataka',
+      address: address.trim(),
+      licenseNumber: licenseNumber.trim() || undefined,
     });
     setLoading(false);
 
-    if (result.success) {
-      setSuccessNotice('Account registered successfully! Redirecting...');
-    } else if (result.error) {
-      setFormError(result.error);
+    if (!res.success && res.error) {
+      setLocalError(res.error);
+      return;
+    }
+
+    if (res.success && res.requiresEmailVerification) {
+      router.replace('/(auth)/verify-email');
     }
   };
 
@@ -151,52 +226,85 @@ export default function SignupScreen() {
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         style={{ flex: 1 }}
       >
-        <ScrollView contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
-          {/* Header Bar */}
-          <View style={styles.navBar}>
-            <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
-              <ArrowLeft size={18} color={Colors.textSecondary} />
-              <Text style={styles.backButtonText}>Back to Sign In</Text>
-            </TouchableOpacity>
+        <ScrollView
+          contentContainerStyle={styles.scrollContent}
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        >
+          {/* Header */}
+          <View style={styles.header}>
+            <CareBridgeLogoIcon size={48} />
+            <Text style={styles.title}>Create Account</Text>
+            <Text style={styles.subtitle}>
+              Join the CareBridge emergency response network
+            </Text>
           </View>
 
           <Card style={styles.formCard}>
-            <View style={styles.logoRow}>
-              <CareBridgeLogoIcon size={44} />
-              <Text style={styles.title}>Register Account</Text>
-              <Text style={styles.subtitle}>
-                Join the verified CareBridge healthcare emergency response network
-              </Text>
-            </View>
-
-            {formError && (
+            {/* Error Banner */}
+            {(localError || error) && (
               <View style={styles.errorBox}>
                 <AlertCircle size={16} color={Colors.critical} />
-                <Text style={styles.errorText}>{formError}</Text>
+                <Text style={styles.errorText}>{localError || error}</Text>
               </View>
             )}
 
-            {successNotice && (
-              <View style={styles.successBox}>
-                <CheckCircle2 size={16} color={Colors.success} />
-                <Text style={styles.successText}>{successNotice}</Text>
-              </View>
-            )}
+            {/* Role Selector */}
+            <Text style={styles.sectionLabel}>Account Type / Role</Text>
+            <View style={styles.rolesGrid}>
+              {REGISTRATION_ROLES.map((r) => {
+                const isSelected = selectedRole === r.id;
+                return (
+                  <TouchableOpacity
+                    key={r.id}
+                    onPress={() => {
+                      setSelectedRole(r.id);
+                      setLocalError(null);
+                    }}
+                    style={[
+                      styles.roleChip,
+                      isSelected ? styles.roleChipActive : null,
+                    ]}
+                  >
+                    <View style={styles.roleChipIcon}>{r.icon}</View>
+                    <View style={styles.roleChipTextCol}>
+                      <Text
+                        style={[
+                          styles.roleChipLabel,
+                          isSelected ? styles.roleChipLabelActive : null,
+                        ]}
+                      >
+                        {r.label}
+                      </Text>
+                      <Text style={styles.roleChipDesc} numberOfLines={1}>
+                        {r.desc}
+                      </Text>
+                    </View>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
 
+            <View style={styles.divider} />
+
+            {/* Basic Info Inputs */}
             <Input
-              label="Full Name / Facility Title"
-              placeholder="Dr. Priya Deshmukh or KIMS Hospital"
-              value={fullName}
-              onChangeText={setFullName}
+              label={isProvider ? 'Facility / Organization Name' : 'Full Legal Name'}
+              placeholder={isProvider ? 'e.g. City General Hospital' : 'e.g. Rajesh Kumar'}
+              value={displayName}
+              onChangeText={setDisplayName}
               leftIcon={<User size={16} color={Colors.textMuted} />}
               required
             />
 
             <Input
               label="Email Address"
-              placeholder="contact@organization.org"
+              placeholder="name@domain.com"
               value={email}
-              onChangeText={setEmail}
+              onChangeText={(val) => {
+                setEmail(val);
+                setLocalError(null);
+              }}
               keyboardType="email-address"
               autoCapitalize="none"
               leftIcon={<Mail size={16} color={Colors.textMuted} />}
@@ -204,67 +312,74 @@ export default function SignupScreen() {
             />
 
             <Input
-              label="Contact Phone"
-              placeholder="+91 98450 12345"
+              label="Phone Number"
+              placeholder="+91 98765 43210"
               value={phone}
               onChangeText={setPhone}
               keyboardType="phone-pad"
               leftIcon={<Phone size={16} color={Colors.textMuted} />}
             />
 
-            {/* Role Selection */}
-            <View style={styles.roleSection}>
-              <Text style={styles.roleSectionLabel}>
-                Account Type (Select Role) <Text style={{ color: Colors.critical }}>*</Text>
-              </Text>
-              <View style={styles.roleGrid}>
-                {publicRoles.map((r) => {
-                  const isSelected = selectedRole === r.role;
-                  return (
-                    <TouchableOpacity
-                      key={r.role}
-                      onPress={() => setSelectedRole(r.role)}
-                      activeOpacity={0.7}
-                      style={[
-                        styles.roleCard,
-                        isSelected ? styles.roleCardActive : styles.roleCardInactive,
-                      ]}
-                    >
-                      <View style={styles.roleCardHeader}>
-                        {r.icon(isSelected ? Colors.primary : Colors.textMuted)}
-                        <Text style={[styles.roleTitle, isSelected ? styles.roleTitleActive : null]}>
-                          {r.title}
-                        </Text>
-                      </View>
-                      <Text style={styles.roleDesc} numberOfLines={2}>
-                        {r.description}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
+            <View style={styles.rowInputs}>
+              <Input
+                label="City"
+                placeholder="Hubballi"
+                value={city}
+                onChangeText={setCity}
+                containerStyle={{ flex: 1, marginRight: 8 }}
+                leftIcon={<MapPin size={15} color={Colors.textMuted} />}
+              />
+              {isProvider && (
+                <Input
+                  label="License / Reg No."
+                  placeholder="REG-12345"
+                  value={licenseNumber}
+                  onChangeText={setLicenseNumber}
+                  containerStyle={{ flex: 1 }}
+                />
+              )}
             </View>
 
-            {selectedRole === 'doctor' && (
-              <Input
-                label="Hospital Affiliation"
-                placeholder="e.g. KIMS Super Specialty Hospital"
-                value={hospitalAffiliation}
-                onChangeText={setHospitalAffiliation}
-                leftIcon={<Building2 size={16} color={Colors.textMuted} />}
-              />
-            )}
+            <Input
+              label="Street Address"
+              placeholder="Location details for dispatch"
+              value={address}
+              onChangeText={setAddress}
+              leftIcon={<MapPin size={16} color={Colors.textMuted} />}
+            />
 
+            {/* Password Inputs */}
             <Input
               label="Password"
-              placeholder="At least 6 characters"
+              placeholder="Enter password"
               value={password}
-              onChangeText={setPassword}
+              onFocus={() => {
+                setPasswordFocused(true);
+                setHasInteractedPassword(true);
+              }}
+              onBlur={() => setPasswordFocused(false)}
+              onChangeText={(val) => {
+                setPassword(val);
+                setHasInteractedPassword(true);
+                if (val.length > 0) {
+                  setPasswordTouched(true);
+                } else {
+                  setPasswordTouched(false);
+                }
+                setLocalError(null);
+              }}
               secureTextEntry={!showPassword}
               autoCapitalize="none"
+              autoCorrect={false}
+              validationState={passwordBorderState}
               leftIcon={<Lock size={16} color={Colors.textMuted} />}
               rightIcon={
-                <TouchableOpacity onPress={() => setShowPassword(!showPassword)}>
+                <TouchableOpacity
+                  onPress={() => setShowPassword((prev) => !prev)}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  accessibilityRole="button"
+                  accessibilityLabel={showPassword ? 'Hide password' : 'Show password'}
+                >
                   {showPassword ? (
                     <EyeOff size={18} color={Colors.textMuted} />
                   ) : (
@@ -279,43 +394,120 @@ export default function SignupScreen() {
               label="Confirm Password"
               placeholder="Re-enter password"
               value={confirmPassword}
-              onChangeText={setConfirmPassword}
-              secureTextEntry={!showPassword}
+              onFocus={() => {
+                setConfirmFocused(true);
+                setHasInteractedPassword(true);
+              }}
+              onBlur={() => setConfirmFocused(false)}
+              onChangeText={(val) => {
+                setConfirmPassword(val);
+                setHasInteractedPassword(true);
+                if (val.length > 0) {
+                  setConfirmTouched(true);
+                } else {
+                  setConfirmTouched(false);
+                }
+                setLocalError(null);
+              }}
+              secureTextEntry={!showConfirmPassword}
               autoCapitalize="none"
+              autoCorrect={false}
+              validationState={confirmBorderState}
               leftIcon={<Lock size={16} color={Colors.textMuted} />}
+              rightIcon={
+                <TouchableOpacity
+                  onPress={() => setShowConfirmPassword((prev) => !prev)}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'
+                  }
+                >
+                  {showConfirmPassword ? (
+                    <EyeOff size={18} color={Colors.textMuted} />
+                  ) : (
+                    <Eye size={18} color={Colors.textMuted} />
+                  )}
+                </TouchableOpacity>
+              }
               required
             />
 
-            {/* Terms checkbox */}
-            <TouchableOpacity
-              onPress={() => setAgreeTerms(!agreeTerms)}
-              style={styles.termsRow}
-              activeOpacity={0.8}
-            >
-              <View style={[styles.checkbox, agreeTerms ? styles.checkboxChecked : null]}>
-                {agreeTerms && <View style={styles.checkboxInner} />}
-              </View>
-              <Text style={styles.termsText}>
-                I acknowledge that CareBridge coordinates verified healthcare emergency resources and agree to the Terms of Service & Privacy Policy.
-              </Text>
-            </TouchableOpacity>
+            {/* Progressive Patient-Only Password Requirements Panel */}
+            {showPatientRequirements && (
+              patientPasswordValidation.isValid ? (
+                <View style={styles.passwordMetRow}>
+                  <CheckCircle2 size={15} color="#16A34A" />
+                  <Text style={styles.passwordMetText}>
+                    Password meets all requirements
+                  </Text>
+                </View>
+              ) : (
+                <View style={styles.requirementsPanel}>
+                  <Text style={styles.requirementsHeader}>Password requirements</Text>
+                  <View style={styles.requirementsGrid}>
+                    {patientPasswordValidation.rules.map((rule) => {
+                      const state = getRuleVisualState(rule.key, rule.passed);
+                      return (
+                        <View
+                          key={rule.key}
+                          style={[
+                            styles.requirementItem,
+                            useThreeColumnGrid
+                              ? styles.requirementItemThreeCol
+                              : styles.requirementItemTwoCol,
+                          ]}
+                        >
+                          {state === 'passed' ? (
+                            <CheckCircle2 size={13} color="#16A34A" />
+                          ) : state === 'failed' ? (
+                            <XCircle size={13} color="#DC2626" />
+                          ) : (
+                            <Circle size={13} color="#94A3B8" />
+                          )}
+                          <Text
+                            numberOfLines={1}
+                            style={[
+                              styles.requirementLabel,
+                              state === 'passed'
+                                ? styles.requirementLabelPassed
+                                : state === 'failed'
+                                ? styles.requirementLabelFailed
+                                : styles.requirementLabelUntouched,
+                            ]}
+                          >
+                            {rule.label}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
+              )
+            )}
 
             <Button
-              title="Complete Registration"
+              title="Create Account"
               onPress={handleSignup}
               loading={loading}
+              disabled={isSubmitDisabled}
               variant="primary"
               size="lg"
-              style={{ marginTop: 16 }}
+              style={{ marginTop: 10 }}
             />
 
-            <View style={styles.loginPrompt}>
-              <Text style={styles.promptText}>Already registered? </Text>
-              <TouchableOpacity onPress={() => router.push('/(auth)/login')}>
-                <Text style={styles.loginLink}>Sign in here</Text>
+            {/* Login link */}
+            <View style={styles.loginRow}>
+              <Text style={styles.loginText}>Already registered?</Text>
+              <TouchableOpacity onPress={() => router.replace('/(auth)/login')}>
+                <Text style={styles.loginLink}> Sign In</Text>
               </TouchableOpacity>
             </View>
           </Card>
+
+          <Text style={styles.adminNote}>
+            Notice: Emergency Coordinator (Admin) accounts cannot be created via public signup.
+          </Text>
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
@@ -328,32 +520,16 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.background,
   },
   scrollContent: {
-    paddingHorizontal: 16,
-    paddingBottom: 32,
+    padding: 16,
+    paddingBottom: 40,
   },
-  navBar: {
-    paddingVertical: 12,
-  },
-  backButton: {
-    flexDirection: 'row',
+  header: {
     alignItems: 'center',
-    gap: 6,
-  },
-  backButtonText: {
-    fontSize: 13,
-    color: Colors.textSecondary,
-    fontWeight: '600',
-  },
-  formCard: {
-    padding: 20,
-    borderRadius: 24,
-  },
-  logoRow: {
-    alignItems: 'center',
+    marginTop: 8,
     marginBottom: 16,
   },
   title: {
-    fontSize: 20,
+    fontSize: 22,
     fontWeight: '800',
     color: '#0F3868',
     marginTop: 8,
@@ -361,133 +537,174 @@ const styles = StyleSheet.create({
   subtitle: {
     fontSize: 12,
     color: Colors.textMuted,
-    textAlign: 'center',
-    marginTop: 4,
+    marginTop: 2,
+  },
+  formCard: {
+    padding: 20,
+    borderRadius: 20,
   },
   errorBox: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
     backgroundColor: Colors.criticalBg,
-    borderColor: Colors.criticalBorder,
     borderWidth: 1,
+    borderColor: Colors.criticalBorder,
     borderRadius: 12,
     padding: 10,
     marginBottom: 14,
+    gap: 8,
   },
   errorText: {
     color: Colors.critical,
     fontSize: 12,
+    fontWeight: '600',
     flex: 1,
   },
-  successBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: Colors.successBg,
-    borderColor: Colors.successBorder,
-    borderWidth: 1,
-    borderRadius: 12,
-    padding: 10,
-    marginBottom: 14,
-  },
-  successText: {
-    color: Colors.success,
-    fontSize: 12,
-    flex: 1,
-  },
-  roleSection: {
-    marginBottom: 14,
-  },
-  roleSectionLabel: {
+  sectionLabel: {
     fontSize: 12,
     fontWeight: '700',
     color: Colors.textSecondary,
     marginBottom: 8,
   },
-  roleGrid: {
+  rolesGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 8,
+    marginBottom: 8,
   },
-  roleCard: {
-    width: '48%',
-    padding: 10,
-    borderRadius: 12,
-    borderWidth: 1,
-  },
-  roleCardActive: {
-    backgroundColor: '#F0FDFA',
-    borderColor: Colors.primary,
-  },
-  roleCardInactive: {
-    backgroundColor: Colors.inputBg,
-    borderColor: Colors.border,
-  },
-  roleCardHeader: {
+  roleChip: {
+    width: '48.5%',
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    marginBottom: 4,
+    backgroundColor: Colors.inputBg,
+    borderWidth: 1,
+    borderColor: Colors.border,
+    borderRadius: 12,
+    padding: 10,
+    gap: 8,
   },
-  roleTitle: {
+  roleChipActive: {
+    backgroundColor: Colors.primaryLight,
+    borderColor: Colors.primary,
+    borderWidth: 1.5,
+  },
+  roleChipIcon: {
+    width: 28,
+    height: 28,
+    borderRadius: 8,
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  roleChipTextCol: {
+    flex: 1,
+  },
+  roleChipLabel: {
     fontSize: 12,
     fontWeight: '700',
     color: Colors.text,
   },
-  roleTitleActive: {
+  roleChipLabelActive: {
     color: Colors.primary,
   },
-  roleDesc: {
+  roleChipDesc: {
     fontSize: 10,
     color: Colors.textMuted,
-    lineHeight: 14,
   },
-  termsRow: {
+  divider: {
+    height: 1,
+    backgroundColor: Colors.divider,
+    marginVertical: 14,
+  },
+  rowInputs: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
-    gap: 8,
-    marginTop: 6,
   },
-  checkbox: {
-    width: 18,
-    height: 18,
-    borderRadius: 4,
-    borderWidth: 1.5,
-    borderColor: Colors.borderDark,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginTop: 2,
+  requirementsPanel: {
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    borderRadius: 12,
+    paddingHorizontal: 11,
+    paddingVertical: 10,
+    marginTop: -2,
+    marginBottom: 8,
   },
-  checkboxChecked: {
-    borderColor: Colors.primary,
-    backgroundColor: '#F0FDFA',
-  },
-  checkboxInner: {
-    width: 10,
-    height: 10,
-    borderRadius: 2,
-    backgroundColor: Colors.primary,
-  },
-  termsText: {
-    flex: 1,
-    fontSize: 11,
+  requirementsHeader: {
+    fontSize: 11.5,
+    fontWeight: '600',
     color: Colors.textSecondary,
-    lineHeight: 16,
+    marginBottom: 8,
   },
-  loginPrompt: {
+  requirementsGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    rowGap: 6,
+    columnGap: 6,
+  },
+  requirementItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  requirementItemTwoCol: {
+    width: '48.5%',
+  },
+  requirementItemThreeCol: {
+    width: '32%',
+  },
+  requirementLabel: {
+    fontSize: 11.5,
+    fontWeight: '500',
+    flexShrink: 1,
+  },
+  requirementLabelUntouched: {
+    color: '#64748B',
+  },
+  requirementLabelPassed: {
+    color: '#15803D',
+    fontWeight: '600',
+  },
+  requirementLabelFailed: {
+    color: '#DC2626',
+    fontWeight: '600',
+  },
+  passwordMetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    backgroundColor: '#F0FDF4',
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    borderRadius: 10,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    marginTop: -2,
+    marginBottom: 8,
+  },
+  passwordMetText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#15803D',
+  },
+  loginRow: {
     flexDirection: 'row',
     justifyContent: 'center',
-    alignItems: 'center',
-    marginTop: 16,
+    marginTop: 18,
   },
-  promptText: {
-    fontSize: 12,
-    color: Colors.textMuted,
+  loginText: {
+    fontSize: 13,
+    color: Colors.textSecondary,
   },
   loginLink: {
-    fontSize: 12,
+    fontSize: 13,
     fontWeight: '700',
     color: Colors.primary,
+  },
+  adminNote: {
+    fontSize: 11,
+    color: Colors.textMuted,
+    textAlign: 'center',
+    marginTop: 16,
+    paddingHorizontal: 20,
   },
 });

@@ -57,7 +57,7 @@ import {
 
 export default function PatientDashboard() {
   const router = useRouter();
-  const { currentUser } = useAuth();
+  const { currentUser, pendingVerificationUser, loading: authLoading } = useAuth();
 
   const [cases, setCases] = useState<EmergencyCase[]>([]);
   const [links, setLinks] = useState<PatientLink[]>([]);
@@ -176,6 +176,20 @@ export default function PatientDashboard() {
     const hasFb = Boolean(c.hasFeedback || dataStore.getFeedbackForCase(c.caseId));
     return isCompleted && !hasFb;
   });
+
+  // Block rendering Patient Dashboard while auth is resolving or email verification is pending
+  if (authLoading || !currentUser || pendingVerificationUser) {
+    return (
+      <SafeAreaView style={styles.container}>
+        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 10 }}>
+          <ActivityIndicator size="large" color={Colors.primary} />
+          <Text style={{ fontSize: 13, color: Colors.textSecondary, fontWeight: '600' }}>
+            Verifying patient session...
+          </Text>
+        </View>
+      </SafeAreaView>
+    );
+  }
 
   return (
     <SafeAreaView style={styles.container}>

@@ -49,7 +49,7 @@ const { width } = Dimensions.get('window');
 
 export default function HomeScreen() {
   const router = useRouter();
-  const { currentUser, loading } = useAuth();
+  const { currentUser, pendingVerificationUser, loading } = useAuth();
   const [showSplash, setShowSplash] = useState(true);
   const [showGuideVideo, setShowGuideVideo] = useState(false);
   const [showContactModal, setShowContactModal] = useState(false);
@@ -148,10 +148,14 @@ export default function HomeScreen() {
   };
 
   useEffect(() => {
-    if (!showSplash && !loading && currentUser) {
-      redirectToRole(currentUser.role);
+    if (!showSplash && !loading) {
+      if (currentUser) {
+        redirectToRole(currentUser.role);
+      } else if (pendingVerificationUser) {
+        router.replace('/(auth)/verify-email');
+      }
     }
-  }, [currentUser, loading, showSplash]);
+  }, [currentUser, pendingVerificationUser, loading, showSplash]);
 
   const redirectToRole = (role: string) => {
     switch (role) {
