@@ -2,6 +2,9 @@ name: Build Unsigned iOS IPA (Sideloadly / AltStore)
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - temp
 
 jobs:
   build-unsigned-ipa:
