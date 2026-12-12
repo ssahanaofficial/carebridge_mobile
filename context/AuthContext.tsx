@@ -31,6 +31,7 @@ import {
 } from '../utils/passwordValidation';
 
 const CACHED_USER_KEY = 'carebridge_mobile_cached_user_v1';
+const SOS_BACKGROUND_EMAIL = 'emergency.sos@carebridge.org';
 
 export interface SignupParams {
   email: string;
@@ -254,6 +255,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setPendingVerificationUser(null);
         setVerificationNotice(null);
         await AsyncStorage.removeItem(CACHED_USER_KEY);
+        setLoading(false);
+        return;
+      }
+
+      // Do not hijack UI navigation, email verification, or sign out the background SOS dispatch session
+      if (fbUser.email?.toLowerCase() === SOS_BACKGROUND_EMAIL || fbUser.isAnonymous) {
         setLoading(false);
         return;
       }

@@ -94,12 +94,16 @@ export default function ProfileScreen() {
       case 'bloodBank':
         return 'Blood Bank Provider';
       case 'oxygen':
+      case 'oxygenProvider':
         return 'Oxygen Depot Provider';
       case 'ambulance':
+      case 'ambulanceProvider':
         return 'Ambulance Fleet Provider';
       case 'doctor':
         return 'Attending Physician';
       case 'attendant':
+      case 'patientAttendant':
+      case 'patient_attendant':
         return 'Patient Attendant';
       default:
         return 'Registered Patient';
@@ -153,7 +157,7 @@ export default function ProfileScreen() {
               <User size={32} color="#00707E" />
             </View>
             <View style={{ flex: 1 }}>
-              <Text style={styles.profileName}>{currentUser?.displayName || 'Sahana S.'}</Text>
+              <Text style={styles.profileName}>{currentUser?.displayName || 'CareBridge User'}</Text>
               <View style={styles.roleBadge}>
                 <Text style={styles.roleBadgeText}>{getRoleTitle(currentUser?.role)}</Text>
               </View>

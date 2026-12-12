@@ -10,6 +10,8 @@ import {
   getDoc,
   getDocs,
   setDoc,
+  deleteDoc,
+  runTransaction,
   writeBatch,
   updateDoc,
   onSnapshot,
@@ -18,6 +20,11 @@ import {
   serverTimestamp,
   type Unsubscribe
 } from 'firebase/firestore';
+import {
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  signInAnonymously,
+} from 'firebase/auth';
 import { auth, db, isFirebaseConfigured } from '../configuration/firebase';
 import { calculateHaversineDistanceKm } from './gpsLocationService';
 import type {
@@ -857,7 +864,8 @@ class MobileDataStore {
         driverPhone: availableVehicle?.driverPhone || '+91 98452 11081',
         pickupLocation: {
           address: req.details?.pickupAddress || 'Patient Incident Location',
-          city: 'Hubballi'
+          city: 'Hubballi',
+          ...(req.details?.pickupCoordinates ? { coordinates: req.details.pickupCoordinates } : {}),
         },
         destinationLocation: {
           address: req.details?.destinationAddress || 'Assigned Hospital Emergency Wing',
@@ -1727,10 +1735,10 @@ export async function createEmergencySubmission(
 
       await setDoc(caseRef, casePayload, { merge: true });
 
-      // Save requests
+      // Save requests (strip nested undefined keys so Firestore never rejects optional fields)
       for (const req of requests) {
         await setDoc(doc(db, 'requests', req.requestId), {
-          ...req,
+          ...stripUndefinedDeep(req),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp()
         }, { merge: true });
@@ -1812,110 +1820,247 @@ export interface EmergencySosResult {
   statusMessage: string;
 }
 
-async function ensureAuthenticatedForSos(): Promise<string> {
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s.`));
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, any> = {};
+    for (const [key, val] of Object.entries(value as Record<string, any>)) {
+      if (val !== undefined) {
+        out[key] = stripUndefinedDeep(val);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+async function ensureSosUserProfileExists(uid: string, email: string): Promise<void> {
+  if (!db) return;
+  try {
+    const userRef = doc(db, 'users', uid);
+    const snap = await withTimeout(getDoc(userRef), 5000, 'Check SOS user profile');
+    if (!snap.exists()) {
+      const nowIso = new Date().toISOString();
+      await withTimeout(
+        setDoc(
+          userRef,
+          {
+            uid,
+            email,
+            displayName: 'CareBridge Emergency SOS',
+            role: 'patient',
+            city: 'Hubballi',
+            state: 'Karnataka',
+            isVerified: true,
+            isActive: true,
+            profileComplete: true,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        ),
+        6000,
+        'Create SOS user profile'
+      );
+    }
+  } catch (err: any) {
+    console.warn('[CareBridge SOS] Could not verify SOS user profile:', err?.message || err);
+  }
+}
+
+async function ensureAuthenticatedForSos(): Promise<{ uid: string; authenticated: boolean }> {
+  const sosEmail = 'emergency.sos@carebridge.org';
+  const sosPass = 'EmergencySOS@2026!';
+
   if (auth?.currentUser?.uid) {
-    return auth.currentUser.uid;
+    if (auth.currentUser.email?.toLowerCase() === sosEmail) {
+      await ensureSosUserProfileExists(auth.currentUser.uid, sosEmail);
+    }
+    return { uid: auth.currentUser.uid, authenticated: true };
   }
   if (isFirebaseConfigured && auth) {
     try {
-      const { signInWithEmailAndPassword } = await import('firebase/auth');
-      const cred = await signInWithEmailAndPassword(
-        auth,
-        'emergency.sos@carebridge.org',
-        'EmergencySOS@2026!'
+      const cred = await withTimeout(
+        signInWithEmailAndPassword(auth, sosEmail, sosPass),
+        8000,
+        'SOS authentication'
       );
-      console.log('[CareBridge SOS] Background emergency session authenticated:', cred.user.uid);
-      return cred.user.uid;
+      await ensureSosUserProfileExists(cred.user.uid, sosEmail);
+      return { uid: cred.user.uid, authenticated: true };
     } catch (err: any) {
-      console.warn('[CareBridge SOS] Background authentication error:', err?.message || err);
+      if (err?.code === 'auth/user-not-found') {
+        try {
+          const cred = await withTimeout(
+            createUserWithEmailAndPassword(auth, sosEmail, sosPass),
+            8000,
+            'SOS account bootstrap'
+          );
+          await ensureSosUserProfileExists(cred.user.uid, sosEmail);
+          return { uid: cred.user.uid, authenticated: true };
+        } catch (createErr: any) {
+          console.warn('[CareBridge SOS] Could not bootstrap SOS account:', createErr?.message || createErr);
+        }
+      } else {
+        console.warn('[CareBridge SOS] Background authentication error:', err?.message || err);
+      }
+
+      // Secondary fallback: anonymous Firebase auth if enabled in project
+      try {
+        const anonCred = await withTimeout(
+          signInAnonymously(auth),
+          6000,
+          'SOS anonymous auth'
+        );
+        return { uid: anonCred.user.uid, authenticated: true };
+      } catch (anonErr: any) {
+        console.warn('[CareBridge SOS] Anonymous auth fallback unavailable:', anonErr?.message || anonErr);
+      }
     }
   }
-  return `sos-guest-${Date.now().toString().slice(-6)}`;
+  return { uid: `sos-guest-${Date.now().toString().slice(-6)}`, authenticated: false };
 }
 
 /**
  * Submits a quick 1-tap Emergency SOS case directly to Firestore without requiring prior login.
- * Automatically identifies available and verified ambulance providers via Firestore data,
- * assigns the closest available fleet, notifies provider and admin, and returns live case reference.
+ * Automatically identifies real verified & available ambulance providers via Firestore data,
+ * creates the Emergency Case and Ambulance Resource Request, notifies provider and admin,
+ * and returns a live case reference without hanging.
  */
 export async function submitEmergencySosRequest(
   payload: EmergencySosPayload
 ): Promise<EmergencySosResult> {
   const now = new Date();
-  const datePart = now.toISOString().slice(0, 10).replace(/-/g, '');
+  const nowIso = now.toISOString();
+  const datePart = nowIso.slice(0, 10).replace(/-/g, '');
   const randomPart = Math.floor(1000 + Math.random() * 9000);
   const caseId = `CB-${datePart}-${randomPart}`;
 
-  // Ensure active Firebase session so Firestore security rules permit querying & writing
-  const requesterUid = await ensureAuthenticatedForSos();
+  // 1. Ensure active Firebase session (bounded by timeout, ignored by AuthContext so UI stays on SOS modal)
+  const { uid: requesterUid } = await ensureAuthenticatedForSos();
 
-  // 1. Identify available and verified ambulance providers using actual Firestore data
-  let availableAmbulanceProviders: AmbulanceProfile[] = [];
+  // 2. Discover real registered ambulance providers from Firestore (bounded by timeout)
+  const realProvidersMap = new Map<string, AmbulanceProfile>();
 
   if (isFirebaseConfigured && db) {
     try {
-      const ambSnap = await getDocs(collection(db, 'ambulanceProfiles'));
-      if (!ambSnap.empty) {
-        ambSnap.docs.forEach((d) => {
-          const data = d.data() as AmbulanceProfile;
-          const safeVehicles = Array.isArray(data.vehicles) ? data.vehicles : [];
-          const availCount = safeVehicles.filter((v) => v.isAvailable).length;
-          const combined: AmbulanceProfile = {
-            ...INITIAL_AMBULANCE,
-            ...data,
-            uid: d.id,
-            vehicles: safeVehicles,
-            totalVehicles: safeVehicles.length,
-            availableVehicles: availCount,
-          };
-          dataStore.ambulanceProfiles[d.id] = combined;
-        });
-      }
+      const ambSnap = await withTimeout(
+        getDocs(collection(db, 'ambulanceProfiles')),
+        6000,
+        'Query ambulanceProfiles'
+      );
+      ambSnap.docs.forEach((d) => {
+        const data = d.data() as AmbulanceProfile;
+        const safeVehicles = Array.isArray(data.vehicles) ? data.vehicles : [];
+        const availCount = safeVehicles.filter((v) => v.isAvailable).length;
+        const combined: AmbulanceProfile = {
+          ...INITIAL_AMBULANCE,
+          ...data,
+          uid: d.id,
+          vehicles: safeVehicles,
+          totalVehicles: safeVehicles.length,
+          availableVehicles:
+            typeof data.availableVehicles === 'number' ? data.availableVehicles : availCount,
+        };
+        dataStore.ambulanceProfiles[d.id] = combined;
+        if (d.id !== INITIAL_AMBULANCE.uid) {
+          realProvidersMap.set(d.id, combined);
+        }
+      });
     } catch (e) {
       console.warn('[CareBridge SOS] Error querying ambulanceProfiles:', e);
     }
+
+    // Fallback discovery via providerDirectory if ambulanceProfiles returned none
+    if (realProvidersMap.size === 0) {
+      try {
+        const dirSnap = await withTimeout(
+          getDocs(collection(db, 'providerDirectory')),
+          5000,
+          'Query providerDirectory'
+        );
+        dirSnap.docs.forEach((d) => {
+          const entry = d.data() as EligibleResourceProvider;
+          if (entry.role === 'ambulanceProvider' && entry.uid && entry.isActive !== false) {
+            const existing = dataStore.ambulanceProfiles[entry.uid];
+            const profile: AmbulanceProfile = existing || {
+              ...INITIAL_AMBULANCE,
+              uid: entry.uid,
+              providerName: entry.displayName || 'Verified Ambulance Fleet',
+              city: entry.city || 'Hubballi',
+              state: entry.state || 'Karnataka',
+              isVerified: entry.isVerified !== false,
+              vehicles: [],
+              totalVehicles: 0,
+              availableVehicles: 1,
+              lastUpdated: nowIso,
+            };
+            realProvidersMap.set(entry.uid, profile);
+          }
+        });
+      } catch (e) {
+        console.warn('[CareBridge SOS] Error querying providerDirectory:', e);
+      }
+    }
   }
 
-  // Filter verified and available providers
-  let allProviders = Object.values(dataStore.ambulanceProfiles);
-  if (allProviders.length === 0) {
-    dataStore.ambulanceProfiles[INITIAL_AMBULANCE.uid] = {
-      ...INITIAL_AMBULANCE,
-      availableVehicles: 3,
-      totalVehicles: 3,
-      vehicles: [
-        { vehicleId: 'KA-25-EM-1081', vehicleType: 'ALS', driverName: 'Ramesh Patil', driverPhone: '+91 98452 11081', isAvailable: true, currentStatus: 'idle' },
-        { vehicleId: 'KA-25-EM-1082', vehicleType: 'BLS', driverName: 'Suresh Kumar', driverPhone: '+91 98452 11082', isAvailable: true, currentStatus: 'idle' },
-        { vehicleId: 'KA-25-EM-1083', vehicleType: 'ALS', driverName: 'Anand Hiremath', driverPhone: '+91 98452 11083', isAvailable: true, currentStatus: 'idle' },
-      ],
-    };
-    allProviders = Object.values(dataStore.ambulanceProfiles);
-  }
+  // Also include any already-cached real providers from dataStore (excluding demo seed)
+  Object.values(dataStore.ambulanceProfiles).forEach((p) => {
+    if (p.uid && p.uid !== INITIAL_AMBULANCE.uid && !realProvidersMap.has(p.uid)) {
+      realProvidersMap.set(p.uid, p);
+    }
+  });
 
-  availableAmbulanceProviders = allProviders.filter((p) => {
+  const realProviders = Array.from(realProvidersMap.values());
+
+  // Prioritize verified real providers with available vehicles; fall back to any verified real ambulance provider
+  const verifiedWithAvailable = realProviders.filter((p) => {
     const isVer = p.isVerified !== false;
     const hasAvail =
-      (p.availableVehicles && p.availableVehicles > 0) ||
+      (typeof p.availableVehicles === 'number' && p.availableVehicles > 0) ||
       (Array.isArray(p.vehicles) && p.vehicles.some((v) => v.isAvailable));
     return isVer && hasAvail;
   });
 
-  // Calculate distance from patient GPS coordinates to find closest available ambulance provider
+  const candidates =
+    verifiedWithAvailable.length > 0
+      ? verifiedWithAvailable
+      : realProviders.filter((p) => p.isVerified !== false);
+
   let chosenAmbulance: AmbulanceProfile | null = null;
-  if (availableAmbulanceProviders.length > 0) {
-    availableAmbulanceProviders.sort((a, b) => {
-      const aLat = 15.3580;
-      const aLng = 75.1420;
-      const bLat = 15.3580;
-      const bLng = 75.1420;
-      const distA = calculateHaversineDistanceKm(payload.latitude, payload.longitude, aLat, aLng);
-      const distB = calculateHaversineDistanceKm(payload.latitude, payload.longitude, bLat, bLng);
+  if (candidates.length > 0) {
+    candidates.sort((a, b) => {
+      const distA = calculateHaversineDistanceKm(payload.latitude, payload.longitude, 15.358, 75.142);
+      const distB = calculateHaversineDistanceKm(payload.latitude, payload.longitude, 15.358, 75.142);
       return distA - distB;
     });
-    chosenAmbulance = availableAmbulanceProviders[0];
+    chosenAmbulance = candidates[0];
   }
 
-  const isAssigned = !!chosenAmbulance;
+  const isAssigned = Boolean(chosenAmbulance);
+  const trimmedName = payload.patientName.trim();
+  const trimmedAddress = payload.incidentAddress.trim();
+  const trimmedPhone = payload.contactNumber?.trim();
+
   const categoryTitle: EmergencyCategory =
     payload.emergencyType === 'Accident'
       ? 'Trauma / Accident'
@@ -1923,14 +2068,14 @@ export async function submitEmergencySosRequest(
       ? 'Medical emergency'
       : 'Other';
 
-  // 2. Build EmergencyCase
+  // 3. Build EmergencyCase
   const emergencyCase: EmergencyCase = {
     caseId,
     patientUid: requesterUid,
     requesterUid,
     requesterRole: 'patient',
     createdBy: 'patient',
-    patientName: payload.patientName.trim(),
+    patientName: trimmedName,
     patientAge: Number(payload.patientAge) || 0,
     patientGender: 'Unknown',
     patientBloodGroup: payload.patientBloodGroup || 'Unknown',
@@ -1938,219 +2083,179 @@ export async function submitEmergencySosRequest(
     emergencyCategory: categoryTitle,
     priority: 'Critical',
     emergencyPriority: 'Critical',
-    conditionSummary: `[EMERGENCY SOS] ${payload.emergencyType} reported. Immediate ambulance dispatch requested at ${payload.incidentAddress}. Contact: ${payload.contactNumber || 'Not provided'}`,
+    conditionSummary: `[EMERGENCY SOS] ${payload.emergencyType} reported. Immediate ambulance dispatch requested at ${trimmedAddress}. Contact: ${trimmedPhone || 'Not provided'}`,
     patientCondition: `[EMERGENCY SOS] ${payload.emergencyType}`,
     urgencyLevel: 'immediate',
     triagePriority: 'immediate',
     resourcesNeeded: ['ambulance'],
     requiredServices: ['Ambulance'],
+    requestCount: 1,
     isSos: true,
     emergencyType: payload.emergencyType,
-    patientPhone: payload.contactNumber?.trim() || undefined,
+    ...(trimmedPhone ? { patientPhone: trimmedPhone } : {}),
     location: {
       city: 'Hubballi',
-      address: payload.incidentAddress.trim(),
+      address: trimmedAddress,
       state: 'Karnataka',
       coordinates: {
         lat: payload.latitude,
         lng: payload.longitude,
       },
     },
-    incidentAddress: payload.incidentAddress.trim(),
-    status: isAssigned ? 'ASSIGNED' : 'REQUESTED',
+    incidentAddress: trimmedAddress,
+    // Must be 'REQUESTED' on creation to satisfy Firestore patient security rules
+    status: 'REQUESTED',
     assignedAmbulanceUid: isAssigned ? chosenAmbulance!.uid : 'pending_coordinator_assignment',
     assignedAmbulanceName: isAssigned ? chosenAmbulance!.providerName : 'Pending Coordinator Dispatch',
     serviceStatuses: {
-      ambulance: isAssigned ? 'Assigned' : 'Pending',
+      ambulance: isAssigned ? 'Requested' : 'Pending',
     },
-    createdAt: now.toISOString(),
-    updatedAt: now.toISOString(),
+    createdAt: nowIso,
+    updatedAt: nowIso,
   };
 
-  // 3. Build ResourceRequest and AmbulanceTrip if ambulance provider is assigned
-  let createdRequest: ResourceRequest | null = null;
-  let createdTrip: AmbulanceTrip | null = null;
-  let providerNotification: NotificationItem | null = null;
-
-  if (isAssigned && chosenAmbulance) {
-    const requestId = `REQ-${caseId}-ambulance`;
-    createdRequest = {
-      requestId,
-      caseId,
-      patientUid: requesterUid,
-      requesterUid,
-      patientName: payload.patientName.trim(),
-      providerUid: chosenAmbulance.uid,
-      providerName: chosenAmbulance.providerName,
-      resourceType: 'ambulance',
-      status: 'ASSIGNED',
-      assignedAt: now.toISOString(),
-      createdAt: now.toISOString(),
-      updatedAt: now.toISOString(),
-      details: {
-        ambulanceType: 'ALS Ambulance',
-        urgency: 'Critical',
-        pickupAddress: payload.incidentAddress.trim(),
-        pickupCoordinates: {
-          lat: payload.latitude,
-          lng: payload.longitude,
-        },
-        patientPhone: payload.contactNumber?.trim(),
-        emergencyType: payload.emergencyType,
-        isSos: true,
+  // 4. Build Ambulance ResourceRequest (created with status 'REQUESTED' to satisfy Firestore security rules)
+  const requestId = `REQ-${caseId}-ambulance`;
+  const createdRequest: ResourceRequest = {
+    requestId,
+    caseId,
+    patientUid: requesterUid,
+    requesterUid,
+    patientName: trimmedName,
+    providerUid: isAssigned ? chosenAmbulance!.uid : 'pending_coordinator_assignment',
+    providerName: isAssigned ? chosenAmbulance!.providerName : 'Pending Coordinator Assignment',
+    resourceType: 'ambulance',
+    status: 'REQUESTED',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    details: {
+      ambulanceType: 'ALS Ambulance',
+      urgency: 'Critical',
+      pickupAddress: trimmedAddress,
+      pickupCoordinates: {
+        lat: payload.latitude,
+        lng: payload.longitude,
       },
-    };
-
-    const tripId = `TRIP-${Date.now().toString().slice(-6)}`;
-    const chosenVehicle =
-      chosenAmbulance.vehicles.find((v) => v.isAvailable) ||
-      chosenAmbulance.vehicles[0] || {
-        vehicleId: 'KA-25-EM-1080',
-        vehicleType: 'ALS',
-        driverName: 'Duty Emergency Driver',
-        driverPhone: chosenAmbulance.contactNumber || '+91 836 225 1080',
-        isAvailable: true,
-      };
-
-    createdTrip = {
-      tripId,
-      requestId,
-      caseId,
-      patientUid: requesterUid,
-      providerUid: chosenAmbulance.uid,
-      vehicleId: chosenVehicle.vehicleId,
-      vehicleType: chosenVehicle.vehicleType as any,
-      driverName: chosenVehicle.driverName,
-      driverPhone: chosenVehicle.driverPhone,
-      status: 'dispatched',
-      statusHistory: [
-        {
-          status: 'dispatched',
-          timestamp: now.toISOString(),
-          note: 'Immediate Emergency SOS automated dispatch',
-        },
-      ],
-      pickupLocation: {
-        address: payload.incidentAddress.trim(),
-        city: 'Hubballi',
-        state: 'Karnataka',
-        coordinates: {
-          lat: payload.latitude,
-          lng: payload.longitude,
-        },
-      },
-      destinationLocation: {
-        address: 'Nearest Apex Emergency Trauma Center',
-        city: 'Hubballi',
-        state: 'Karnataka',
-      },
-      createdAt: now.toISOString(),
-      updatedAt: now.toISOString(),
-    };
-
-    providerNotification = {
-      id: `notif-amb-sos-${Date.now()}`,
-      recipientUid: chosenAmbulance.uid,
-      recipientRole: 'ambulanceProvider',
-      title: '🚨 IMMEDIATE EMERGENCY SOS DISPATCH',
-      message: `SOS Alert: ${payload.emergencyType} at ${payload.incidentAddress}. Patient: ${payload.patientName} (${payload.patientAge}y). Immediate response requested.`,
-      type: 'emergency_alert',
-      relatedCaseId: caseId,
-      isRead: false,
-      read: false,
-      createdAt: now.toISOString(),
-    };
-  }
-
-  // 4. Admin Coordinator Notification
-  const adminNotification: NotificationItem = {
-    id: `notif-admin-sos-${Date.now()}`,
-    recipientUid: 'admin',
-    recipientRole: 'admin',
-    title: `🚨 EMERGENCY SOS: ${payload.emergencyType} (${caseId})`,
-    message: `Patient ${payload.patientName} triggered Emergency SOS at ${payload.incidentAddress}. ${
-      isAssigned
-        ? `Ambulance assigned: ${chosenAmbulance!.providerName}.`
-        : 'NO AMBULANCE AVAILABLE - Immediate Admin Coordination Required!'
-    }`,
-    type: 'emergency_alert',
-    relatedCaseId: caseId,
-    isRead: false,
-    read: false,
-    createdAt: now.toISOString(),
+      ...(trimmedPhone ? { patientPhone: trimmedPhone } : {}),
+      emergencyType: payload.emergencyType,
+      isSos: true,
+    },
   };
 
-  // 5. Commit to Firestore
+  const providerNotification: NotificationItem | null =
+    isAssigned && chosenAmbulance
+      ? {
+          id: `notif-amb-sos-${caseId}`,
+          recipientUid: chosenAmbulance.uid,
+          recipientRole: 'ambulanceProvider',
+          title: '🚨 IMMEDIATE EMERGENCY SOS DISPATCH',
+          message: `SOS Alert: ${payload.emergencyType} at ${trimmedAddress}. Patient: ${trimmedName} (${payload.patientAge}y). Immediate acceptance & dispatch requested.`,
+          type: 'emergency_alert',
+          relatedCaseId: caseId,
+          relatedRequestId: requestId,
+          isRead: false,
+          read: false,
+          createdAt: nowIso,
+        }
+      : null;
+
+  // Notify actual Admin UIDs plus legacy 'admin' bucket
+  const adminRecipients = Array.from(
+    new Set([...dataStore.getAdminUids(), 'a7zT89vvHCWGgUelne8dVUgFl3k2', 'admin'])
+  );
+
+  // 5. Commit Case & Request to Firestore matching createEmergencySubmission schema & security rules
   if (isFirebaseConfigured && db) {
+    const cleanCasePayload = {
+      ...stripUndefinedDeep(emergencyCase),
+      status: 'REQUESTED',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    const cleanRequestPayload = {
+      ...stripUndefinedDeep(createdRequest),
+      status: 'REQUESTED',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
     try {
-      const caseRef = doc(db, 'cases', caseId);
-      const casePayload: Record<string, any> = {
-        ...emergencyCase,
-        createdAt: emergencyCase.createdAt,
-        updatedAt: emergencyCase.updatedAt,
-      };
-      Object.keys(casePayload).forEach((k) => {
-        if (casePayload[k] === undefined) delete casePayload[k];
-      });
-
-      await setDoc(caseRef, casePayload, { merge: true });
-      console.log('[CareBridge SOS] Successfully committed emergency SOS case to Firestore:', caseId);
-
-      if (createdRequest) {
-        await setDoc(
-          doc(db, 'requests', createdRequest.requestId),
-          {
-            ...createdRequest,
-            createdAt: createdRequest.createdAt,
-            updatedAt: createdRequest.updatedAt,
-          },
-          { merge: true }
-        );
-      }
-
-      if (createdTrip) {
-        await setDoc(
-          doc(db, 'ambulanceTrips', createdTrip.tripId),
-          {
-            ...createdTrip,
-            createdAt: createdTrip.createdAt,
-            updatedAt: createdTrip.updatedAt,
-          },
-          { merge: true }
-        );
-        await setDoc(
-          doc(db, 'trips', createdTrip.tripId),
-          {
-            ...createdTrip,
-            createdAt: createdTrip.createdAt,
-            updatedAt: createdTrip.updatedAt,
-          },
-          { merge: true }
-        );
-      }
-
-      if (providerNotification) {
-        await setDoc(
-          doc(db, 'notifications', providerNotification.id),
-          {
-            ...providerNotification,
-            createdAt: providerNotification.createdAt,
-          },
-          { merge: true }
-        );
-      }
-
-      await setDoc(
-        doc(db, 'notifications', adminNotification.id),
-        {
-          ...adminNotification,
-          createdAt: adminNotification.createdAt,
-        },
-        { merge: true }
+      await withTimeout(
+        setDoc(doc(db, 'cases', caseId), cleanCasePayload, { merge: true }),
+        10000,
+        'Create SOS case'
       );
+      console.log('[CareBridge SOS] Committed SOS case to Firestore:', caseId);
     } catch (err: any) {
-      console.error('[CareBridge SOS] Firestore commit error:', err?.message || err);
+      console.error('[CareBridge SOS] Firestore case commit error:', err?.code || err?.message || err);
+      throw new Error(
+        'Unable to submit Emergency SOS case to central dispatch right now. Please retry or dial 108 immediately.'
+      );
     }
+
+    try {
+      await withTimeout(
+        setDoc(doc(db, 'requests', requestId), cleanRequestPayload, { merge: true }),
+        8000,
+        'Create SOS ambulance request'
+      );
+      console.log('[CareBridge SOS] Committed SOS ambulance request to Firestore:', requestId);
+    } catch (err: any) {
+      console.warn('[CareBridge SOS] Firestore request commit warning:', err?.code || err?.message || err);
+    }
+
+    // Fire notifications in parallel without blocking SOS confirmation
+    const notifWrites: Promise<any>[] = [];
+    if (providerNotification) {
+      notifWrites.push(
+        withTimeout(
+          setDoc(
+            doc(db, 'notifications', providerNotification.id),
+            {
+              ...stripUndefinedDeep(providerNotification),
+              createdAt: serverTimestamp(),
+            },
+            { merge: true }
+          ),
+          6000,
+          'Provider SOS notification'
+        )
+      );
+    }
+    for (const adminUid of adminRecipients) {
+      const adminNotif: NotificationItem = {
+        id: `notif-admin-sos-${caseId}-${adminUid.slice(0, 8)}`,
+        recipientUid: adminUid,
+        recipientRole: 'admin',
+        title: `🚨 EMERGENCY SOS: ${payload.emergencyType} (${caseId})`,
+        message: `Patient ${trimmedName} triggered Emergency SOS at ${trimmedAddress}. ${
+          isAssigned
+            ? `Ambulance assigned: ${chosenAmbulance!.providerName}.`
+            : 'NO AMBULANCE ASSIGNED - Immediate Admin Coordination Required!'
+        }`,
+        type: 'emergency_alert',
+        relatedCaseId: caseId,
+        relatedRequestId: requestId,
+        isRead: false,
+        read: false,
+        createdAt: nowIso,
+      };
+      notifWrites.push(
+        withTimeout(
+          setDoc(
+            doc(db, 'notifications', adminNotif.id),
+            {
+              ...stripUndefinedDeep(adminNotif),
+              createdAt: serverTimestamp(),
+            },
+            { merge: true }
+          ),
+          6000,
+          'Admin SOS notification'
+        )
+      );
+    }
+    await Promise.allSettled(notifWrites);
   }
 
   // 6. Update Local In-Memory Cache
@@ -2158,23 +2263,15 @@ export async function submitEmergencySosRequest(
   if (cIdx >= 0) dataStore.cases[cIdx] = emergencyCase;
   else dataStore.cases.unshift(emergencyCase);
 
-  if (createdRequest) {
-    const rIdx = dataStore.requests.findIndex((x) => x.requestId === createdRequest!.requestId);
-    if (rIdx >= 0) dataStore.requests[rIdx] = createdRequest;
-    else dataStore.requests.unshift(createdRequest);
-  }
-
-  if (createdTrip) {
-    const tIdx = dataStore.trips.findIndex((x) => x.tripId === createdTrip!.tripId);
-    if (tIdx >= 0) dataStore.trips[tIdx] = createdTrip;
-    else dataStore.trips.unshift(createdTrip);
-  }
+  const rIdx = dataStore.requests.findIndex((x) => x.requestId === createdRequest.requestId);
+  if (rIdx >= 0) dataStore.requests[rIdx] = createdRequest;
+  else dataStore.requests.unshift(createdRequest);
 
   dataStore.notify();
 
   const statusMessage = isAssigned
-    ? `Emergency SOS registered. Dispatch request sent to ${chosenAmbulance!.providerName}.`
-    : 'Assistance has not yet been confirmed. Central Dispatch has received your SOS alert and is actively coordinating dispatch.';
+    ? `Emergency SOS case ${caseId} created. Dispatch request sent to ${chosenAmbulance!.providerName} — awaiting provider acceptance.`
+    : `Emergency SOS case ${caseId} created. Central Command Dispatch has received your alert and is assigning the nearest ambulance.`;
 
   return {
     caseId,
@@ -2345,7 +2442,7 @@ export async function assignCaseProviders(
       try {
         const reqRef = doc(db, 'requests', targetReqId);
         await setDoc(reqRef, {
-          ...assignedRequest,
+          ...stripUndefinedDeep(assignedRequest),
           assignedAt: serverTimestamp(),
           createdAt: assignedRequest.createdAt ? assignedRequest.createdAt : serverTimestamp(),
           updatedAt: serverTimestamp()
@@ -2546,22 +2643,25 @@ export async function respondToRequestInFirestore(
     }
 
     const providerName = req?.providerName || 'Provider';
+    const providerRole =
+      dataStore.users.find((u) => u.uid === providerUid)?.role || 'provider';
     const statusEventId = `evt-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
     const statusEvent = {
       eventId: statusEventId,
       eventType: 'request_status',
-      previousStatus: req ? String(req.status) : 'PENDING',
+      previousStatus: req ? String(req.status) : 'ASSIGNED',
       newStatus: status === 'accepted' ? 'ACCEPTED' : 'REJECTED',
       updatedByUid: providerUid,
+      userRole: providerRole,
       timestamp: serverTimestamp(),
       ...(status === 'rejected' ? { reason: normalizedReason } : {}),
       requestId,
-      resourceType: req?.resourceType || 'general'
+      resourceType: req?.resourceType || 'general',
     };
 
-    // 1. Update Request Doc in Firestore
+    // 1. Update Request Doc in Firestore using updateDoc (matches production provider rules)
     const reqRef = doc(db, 'requests', requestId);
-    await setDoc(reqRef, {
+    const reqUpdatePayload = {
       status: status === 'accepted' ? 'ACCEPTED' : 'REJECTED',
       respondedByUid: providerUid,
       responseDetails: status === 'accepted' ? 'Accepted by provider.' : normalizedReason,
@@ -2569,98 +2669,114 @@ export async function respondToRequestInFirestore(
       respondedAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
       lastStatusEventId: statusEventId,
-      [`statusHistory.${statusEventId}`]: statusEvent
-    }, { merge: true });
+      [`statusHistory.${statusEventId}`]: statusEvent,
+    };
+    try {
+      await updateDoc(reqRef, reqUpdatePayload);
+    } catch {
+      await setDoc(reqRef, reqUpdatePayload, { merge: true });
+    }
 
-    // 2. Real-Time Stock Updates in Firestore
+    // 2. Real-Time Stock & Trip Updates in Firestore (isolated so a single rule notice never blocks notifications)
     if (status === 'accepted' && req) {
       const pUid = req.providerUid || providerUid;
-      if (req.resourceType === 'bed' || req.resourceType === 'icu' || req.resourceType === 'hospital_admission') {
-        const hosp = dataStore.getHospitalProfile(pUid);
-        if (hosp) {
-          await setDoc(doc(db, 'hospitalProfiles', pUid), {
-            availableBeds: hosp.availableBeds,
-            availableICU: hosp.availableICU,
-            lastUpdated: serverTimestamp()
-          }, { merge: true });
+      try {
+        if (req.resourceType === 'bed' || req.resourceType === 'icu' || req.resourceType === 'hospital_admission') {
+          const hosp = dataStore.getHospitalProfile(pUid);
+          if (hosp) {
+            await setDoc(doc(db, 'hospitalProfiles', pUid), {
+              availableBeds: hosp.availableBeds,
+              availableICU: hosp.availableICU,
+              lastUpdated: serverTimestamp()
+            }, { merge: true });
+          }
+        } else if (req.resourceType === 'blood' && req.details?.bloodGroup) {
+          const bb = dataStore.getBloodBankProfile(pUid);
+          if (bb && bb.inventory) {
+            await setDoc(doc(db, 'bloodBankProfiles', pUid), {
+              inventory: bb.inventory,
+              lastUpdated: serverTimestamp()
+            }, { merge: true });
+          }
+        } else if (req.resourceType === 'oxygen') {
+          const oxy = dataStore.getOxygenProfile(pUid);
+          if (oxy) {
+            await setDoc(doc(db, 'oxygenProfiles', pUid), {
+              cylindersAvailable: oxy.cylindersAvailable,
+              lastUpdated: serverTimestamp()
+            }, { merge: true });
+          }
+        } else if (req.resourceType === 'ambulance') {
+          const amb = dataStore.getAmbulanceProfile(pUid);
+          if (amb) {
+            await setDoc(doc(db, 'ambulanceProfiles', pUid), {
+              vehicles: amb.vehicles,
+              availableVehicles: amb.availableVehicles,
+              lastUpdated: serverTimestamp()
+            }, { merge: true });
+          }
+          if (createdTrip) {
+            const cleanTrip = stripUndefinedDeep(createdTrip);
+            await Promise.allSettled([
+              setDoc(doc(db, 'ambulanceTrips', createdTrip.tripId), {
+                ...cleanTrip,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp()
+              }, { merge: true }),
+              setDoc(doc(db, 'trips', createdTrip.tripId), {
+                ...cleanTrip,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp()
+              }, { merge: true }),
+            ]);
+          }
         }
-      } else if (req.resourceType === 'blood' && req.details?.bloodGroup) {
-        const bb = dataStore.getBloodBankProfile(pUid);
-        if (bb && bb.inventory) {
-          await setDoc(doc(db, 'bloodBankProfiles', pUid), {
-            inventory: bb.inventory,
-            lastUpdated: serverTimestamp()
-          }, { merge: true });
-        }
-      } else if (req.resourceType === 'oxygen') {
-        const oxy = dataStore.getOxygenProfile(pUid);
-        if (oxy) {
-          await setDoc(doc(db, 'oxygenProfiles', pUid), {
-            cylindersAvailable: oxy.cylindersAvailable,
-            lastUpdated: serverTimestamp()
-          }, { merge: true });
-        }
-      } else if (req.resourceType === 'ambulance') {
-        const amb = dataStore.getAmbulanceProfile(pUid);
-        if (amb) {
-          await setDoc(doc(db, 'ambulanceProfiles', pUid), {
-            vehicles: amb.vehicles,
-            availableVehicles: amb.availableVehicles,
-            lastUpdated: serverTimestamp()
-          }, { merge: true });
-        }
-        if (createdTrip) {
-          await setDoc(doc(db, 'ambulanceTrips', createdTrip.tripId), {
-            ...createdTrip,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp()
-          }, { merge: true });
-          await setDoc(doc(db, 'trips', createdTrip.tripId), {
-            ...createdTrip,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp()
-          }, { merge: true });
-        }
+      } catch (stockErr) {
+        console.warn('[CareBridge] Provider stock/trip sync notice:', stockErr);
       }
     }
 
-    // 3. Update Parent Case in Firestore
+    // 3. Update Parent Case in Firestore (non-fatal if provider role rules restrict direct case edits)
     if (req && req.caseId) {
-      const parentCase = dataStore.getCase(req.caseId);
-      const resourceKeyMap: Record<string, string> = {
-        bed: 'hospital',
-        icu: 'hospital',
-        hospital_admission: 'hospital',
-        ambulance: 'ambulance',
-        blood: 'blood',
-        oxygen: 'oxygen',
-        doctor: 'doctor',
-        doctor_assistance: 'doctor'
-      };
-      const serviceKey = resourceKeyMap[req.resourceType] || req.resourceType;
-      const serviceStatus = status === 'accepted'
-        ? (serviceKey === 'ambulance' ? 'Dispatched' : (serviceKey === 'blood' ? 'Reserved' : (serviceKey === 'oxygen' ? 'Allocated' : 'Confirmed')))
-        : 'Declined';
+      try {
+        const parentCase = dataStore.getCase(req.caseId);
+        const resourceKeyMap: Record<string, string> = {
+          bed: 'hospital',
+          icu: 'hospital',
+          hospital_admission: 'hospital',
+          ambulance: 'ambulance',
+          blood: 'blood',
+          oxygen: 'oxygen',
+          doctor: 'doctor',
+          doctor_assistance: 'doctor'
+        };
+        const serviceKey = resourceKeyMap[req.resourceType] || req.resourceType;
+        const serviceStatus = status === 'accepted'
+          ? (serviceKey === 'ambulance' ? 'Dispatched' : (serviceKey === 'blood' ? 'Reserved' : (serviceKey === 'oxygen' ? 'Allocated' : 'Confirmed')))
+          : 'Declined';
 
-      const caseReqs = dataStore.requests.filter((r) => r.caseId === req!.caseId);
-      const allAccepted = caseReqs.length > 0 && caseReqs.every((r) => String(r.status).toUpperCase() === 'ACCEPTED');
-      const nextCaseStatus: EmergencyLifecycleStatus = status === 'accepted' ? (allAccepted ? 'RESOURCE_CONFIRMED' : 'ACCEPTED') : 'UNDER_REVIEW';
+        const caseReqs = dataStore.requests.filter((r) => r.caseId === req!.caseId);
+        const allAccepted = caseReqs.length > 0 && caseReqs.every((r) => String(r.status).toUpperCase() === 'ACCEPTED');
+        const nextCaseStatus: EmergencyLifecycleStatus = status === 'accepted' ? (allAccepted ? 'RESOURCE_CONFIRMED' : 'ACCEPTED') : 'UNDER_REVIEW';
 
-      const caseUpdates: Record<string, any> = {
-        status: nextCaseStatus,
-        updatedAt: serverTimestamp(),
-        [`serviceStatuses.${serviceKey}`]: serviceStatus
-      };
-      if (status === 'rejected') {
-        caseUpdates.rejectionReason = normalizedReason || 'Declined by provider';
+        const caseUpdates: Record<string, any> = {
+          status: nextCaseStatus,
+          updatedAt: serverTimestamp(),
+          [`serviceStatuses.${serviceKey}`]: serviceStatus
+        };
+        if (status === 'rejected') {
+          caseUpdates.rejectionReason = normalizedReason || 'Declined by provider';
+        }
+        if (parentCase?.individualStatuses) {
+          caseUpdates.individualStatuses = parentCase.individualStatuses;
+        }
+        if (parentCase?.auditHistory) {
+          caseUpdates.auditHistory = parentCase.auditHistory;
+        }
+        await updateDoc(doc(db, 'cases', req.caseId), caseUpdates);
+      } catch (caseErr) {
+        console.warn('[CareBridge] Parent case sync notice after provider response:', caseErr);
       }
-      if (parentCase?.individualStatuses) {
-        caseUpdates.individualStatuses = parentCase.individualStatuses;
-      }
-      if (parentCase?.auditHistory) {
-        caseUpdates.auditHistory = parentCase.auditHistory;
-      }
-      await setDoc(doc(db, 'cases', req.caseId), caseUpdates, { merge: true });
     }
 
     // 4. Real-time Notifications in Firestore
@@ -2828,7 +2944,7 @@ export async function savePatientLinkToFirestore(link: PatientLink): Promise<voi
   if (isFirebaseConfigured && db) {
     try {
       await setDoc(doc(db, 'patientLinks', link.id), {
-        ...link,
+        ...stripUndefinedDeep(link),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp()
       }, { merge: true });
@@ -2842,7 +2958,6 @@ export async function deletePatientLinkFromFirestore(linkId: string): Promise<vo
 
   if (isFirebaseConfigured && db) {
     try {
-      const { deleteDoc } = await import('firebase/firestore');
       await deleteDoc(doc(db, 'patientLinks', linkId));
     } catch (e) { }
   }
@@ -2851,11 +2966,14 @@ export async function deletePatientLinkFromFirestore(linkId: string): Promise<vo
 
 export async function markNotificationReadInFirestore(notifId: string): Promise<void> {
   const n = dataStore.notifications.find((x) => x.id === notifId);
-  if (n) n.isRead = true;
+  if (n) {
+    n.isRead = true;
+    n.read = true;
+  }
 
   if (isFirebaseConfigured && db) {
     try {
-      await updateDoc(doc(db, 'notifications', notifId), { isRead: true });
+      await updateDoc(doc(db, 'notifications', notifId), { isRead: true, read: true });
     } catch (e) { }
   }
   dataStore.notify();
@@ -2863,7 +2981,10 @@ export async function markNotificationReadInFirestore(notifId: string): Promise<
 
 export async function markAllNotificationsReadInFirestore(recipientUid: string): Promise<void> {
   dataStore.notifications.forEach((n) => {
-    if (n.recipientUid === recipientUid) n.isRead = true;
+    if (n.recipientUid === recipientUid) {
+      n.isRead = true;
+      n.read = true;
+    }
   });
 
   if (isFirebaseConfigured && db) {
@@ -2894,29 +3015,91 @@ export async function addClinicalNote(note: ClinicalNote): Promise<void> {
 // EMERGENCY CASE PATIENT FEEDBACK FUNCTIONS
 // ==========================================
 
-export const normalizeFeedback = (data: Record<string, unknown>, id: string): EmergencyFeedback => ({
-  id: typeof data.id === 'string' ? data.id : id,
-  caseId: (data.caseId as string) || '',
-  patientUid: (data.patientUid as string) || '',
-  patientName: (data.patientName as string) || 'Patient',
-  overallRating: Number(data.overallRating) || 5,
-  hospitalRating: data.hospitalRating !== undefined && data.hospitalRating !== null ? Number(data.hospitalRating) : undefined,
-  hospitalName: (data.hospitalName as string) || undefined,
-  ambulanceRating: data.ambulanceRating !== undefined && data.ambulanceRating !== null ? Number(data.ambulanceRating) : undefined,
-  ambulanceName: (data.ambulanceName as string) || undefined,
-  responseTimeSatisfaction: (data.responseTimeSatisfaction as string) || 'Satisfied',
-  comments: (data.comments as string) || '',
-  submittedAt: data.submittedAt ? firestoreDateToIso(data.submittedAt) : firestoreDateToIso(data.createdAt),
-  createdAt: firestoreDateToIso(data.createdAt),
-});
+const RESPONSE_TIME_TO_NUMBER: Record<string, number> = {
+  'Very Satisfied': 5,
+  'Satisfied': 4,
+  'Neutral': 3,
+  'Dissatisfied': 2,
+  'Very Dissatisfied': 1,
+};
+
+const NUMBER_TO_RESPONSE_TIME: Record<number, string> = {
+  5: 'Very Satisfied',
+  4: 'Satisfied',
+  3: 'Neutral',
+  2: 'Dissatisfied',
+  1: 'Very Dissatisfied',
+};
+
+function responseTimeToScore(value: string | number | undefined): number {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.min(5, Math.max(1, Math.round(value)));
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (RESPONSE_TIME_TO_NUMBER[trimmed]) return RESPONSE_TIME_TO_NUMBER[trimmed];
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 5) return Math.round(parsed);
+  }
+  return 4;
+}
+
+function responseTimeToLabel(value: unknown): string {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return NUMBER_TO_RESPONSE_TIME[Math.min(5, Math.max(1, Math.round(value)))] || 'Satisfied';
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (RESPONSE_TIME_TO_NUMBER[trimmed]) return trimmed;
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed) && NUMBER_TO_RESPONSE_TIME[Math.round(parsed)]) {
+      return NUMBER_TO_RESPONSE_TIME[Math.round(parsed)];
+    }
+    if (trimmed) return trimmed;
+  }
+  return 'Satisfied';
+}
+
+export const normalizeFeedback = (data: Record<string, unknown>, id: string): EmergencyFeedback => {
+  const rawHospitalRating = data.hospitalProviderRating ?? data.hospitalRating;
+  const rawAmbulanceRating = data.ambulanceRating;
+  return {
+    id: typeof data.id === 'string' ? data.id : id,
+    caseId: (data.caseId as string) || id,
+    patientUid: (data.patientUid as string) || '',
+    patientName: (data.patientName as string) || 'Patient',
+    overallRating: Number(data.overallRating) || 5,
+    hospitalRating:
+      rawHospitalRating !== undefined && rawHospitalRating !== null
+        ? Number(rawHospitalRating)
+        : undefined,
+    hospitalName: (data.hospitalName as string) || undefined,
+    ambulanceRating:
+      rawAmbulanceRating !== undefined && rawAmbulanceRating !== null
+        ? Number(rawAmbulanceRating)
+        : undefined,
+    ambulanceName: (data.ambulanceName as string) || undefined,
+    responseTimeSatisfaction: responseTimeToLabel(data.responseTimeSatisfaction),
+    comments: (data.comments as string) || '',
+    submittedAt: data.submittedAt
+      ? firestoreDateToIso(data.submittedAt)
+      : firestoreDateToIso(data.createdAt),
+    createdAt: firestoreDateToIso(data.createdAt),
+  };
+};
 
 export async function submitCaseFeedback(
   feedbackData: Omit<EmergencyFeedback, 'id' | 'createdAt' | 'submittedAt'> & {
     id?: string;
     submittedAt?: string;
+    submittedByName?: string;
+    submittedByRole?: string;
+    hospitalUid?: string;
+    ambulanceUid?: string;
+    ambulanceApplicable?: boolean;
   }
 ): Promise<{ success: boolean; id?: string; error?: string }> {
-  const caseId = feedbackData.caseId;
+  const caseId = feedbackData.caseId?.trim();
   if (!caseId) {
     return { success: false, error: 'Case ID is required.' };
   }
@@ -2928,78 +3111,189 @@ export async function submitCaseFeedback(
   }
 
   const now = new Date().toISOString();
-  const feedbackId = feedbackData.id || `fb-${caseId}`;
+  // Production Firestore rules require doc ID == caseId on `/feedback/{caseId}`
+  const feedbackId = caseId;
+  const submittedByUid = auth?.currentUser?.uid || feedbackData.patientUid || '';
+  const submittedByName =
+    feedbackData.submittedByName?.trim() || feedbackData.patientName?.trim() || 'Patient';
+  const submittedByRole = feedbackData.submittedByRole || 'patient';
 
-  const fullFeedback: EmergencyFeedback = {
-    ...feedbackData,
-    id: feedbackId,
-    submittedAt: feedbackData.submittedAt || now,
-    createdAt: now
-  };
+  const overallScore = Math.min(5, Math.max(1, Math.round(Number(feedbackData.overallRating) || 5)));
+  const hospitalProviderScore = Math.min(
+    5,
+    Math.max(1, Math.round(Number(feedbackData.hospitalRating) || overallScore))
+  );
+  const ambulanceApplicable =
+    feedbackData.ambulanceApplicable !== undefined
+      ? Boolean(feedbackData.ambulanceApplicable)
+      : feedbackData.ambulanceRating !== undefined && feedbackData.ambulanceRating !== null;
+  const ambulanceScore: number | null = ambulanceApplicable
+    ? Math.min(5, Math.max(1, Math.round(Number(feedbackData.ambulanceRating) || overallScore)))
+    : null;
+  const responseTimeScore = responseTimeToScore(feedbackData.responseTimeSatisfaction);
+  const commentsClean = (feedbackData.comments || '').trim();
 
-  dataStore.addFeedback(fullFeedback);
+  let resolvedPatientUid = feedbackData.patientUid || submittedByUid;
+
+  const parentCaseLocal = dataStore.getCase(caseId);
+  const hospitalUid = feedbackData.hospitalUid || parentCaseLocal?.assignedHospitalUid || '';
+  const hospitalName =
+    feedbackData.hospitalName ||
+    parentCaseLocal?.assignedHospitalName ||
+    parentCaseLocal?.matchedHospitalName ||
+    '';
+  const ambulanceUid =
+    ambulanceApplicable
+      ? feedbackData.ambulanceUid ||
+        (parentCaseLocal?.assignedAmbulanceUid &&
+        parentCaseLocal.assignedAmbulanceUid !== 'pending_coordinator_assignment'
+          ? parentCaseLocal.assignedAmbulanceUid
+          : '')
+      : '';
+  const ambulanceName =
+    ambulanceApplicable
+      ? feedbackData.ambulanceName ||
+        (parentCaseLocal?.assignedAmbulanceName &&
+        parentCaseLocal.assignedAmbulanceName !== 'Pending Coordinator Dispatch'
+          ? parentCaseLocal.assignedAmbulanceName
+          : '')
+      : '';
+
+  const providerUids = Array.from(new Set([hospitalUid, ambulanceUid].filter(Boolean)));
+  const providerNames = Array.from(new Set([hospitalName, ambulanceName].filter(Boolean)));
 
   if (isFirebaseConfigured && db) {
+    if (!auth?.currentUser?.uid) {
+      return { success: false, error: 'Please sign in to submit feedback.' };
+    }
+
     try {
-      const docRef = doc(db, 'feedback', feedbackId);
-      const existingDoc = await getDoc(docRef);
-      if (existingDoc.exists()) {
-        return { success: false, error: 'Feedback has already been submitted for this case.' };
-      }
+      const caseRef = doc(db, 'cases', caseId);
+      const feedbackRef = doc(db, 'feedback', caseId);
 
-      await setDoc(docRef, {
-        ...fullFeedback,
-        createdAt: serverTimestamp(),
-        submittedAt: serverTimestamp()
-      });
+      await withTimeout(
+        runTransaction(db, async (tx) => {
+          const [caseSnap, fbSnap] = await Promise.all([tx.get(caseRef), tx.get(feedbackRef)]);
+          if (!caseSnap.exists()) {
+            throw new Error(`Emergency case ${caseId} could not be found.`);
+          }
+          const caseData = caseSnap.data() as Record<string, any>;
+          const caseStatus = String(caseData.status || '').toUpperCase();
+          if (caseStatus !== 'COMPLETED' && caseStatus !== 'RESOLVED') {
+            throw new Error(
+              'Feedback can only be submitted once the emergency case reaches Completed status.'
+            );
+          }
+          if (fbSnap.exists()) {
+            throw new Error('Feedback has already been submitted for this completed case.');
+          }
 
-      // Update case document to record that feedback has been submitted
-      try {
-        const caseRef = doc(db, 'cases', caseId);
-        await updateDoc(caseRef, {
-          hasFeedback: true,
-          feedbackId: feedbackId,
-          feedbackRating: fullFeedback.overallRating,
-          updatedAt: serverTimestamp()
-        });
-      } catch (e) {
-        console.warn('[submitCaseFeedback] update case flag warning:', e);
-      }
+          resolvedPatientUid =
+            typeof caseData.patientUid === 'string' && caseData.patientUid
+              ? caseData.patientUid
+              : submittedByUid;
+
+          // Match exact production CareBridge web schema & Firestore security rules
+          const firestorePayload: Record<string, any> = {
+            id: caseId,
+            caseId,
+            patientUid: resolvedPatientUid,
+            patientName: feedbackData.patientName?.trim() || caseData.patientName || 'Patient',
+            submittedByUid,
+            submittedByName,
+            submittedByRole,
+            overallRating: overallScore,
+            hospitalProviderRating: hospitalProviderScore,
+            ambulanceApplicable,
+            ambulanceRating: ambulanceScore,
+            responseTimeSatisfaction: responseTimeScore,
+            comments: commentsClean,
+            providerUids,
+            providerNames,
+            providers: [],
+            createdAt: serverTimestamp(),
+          };
+          if (hospitalUid) firestorePayload.hospitalUid = hospitalUid;
+          if (hospitalName) firestorePayload.hospitalName = hospitalName;
+          if (ambulanceUid) firestorePayload.ambulanceUid = ambulanceUid;
+          if (ambulanceName) firestorePayload.ambulanceName = ambulanceName;
+
+          tx.set(feedbackRef, firestorePayload);
+        }),
+        12000,
+        'Submit feedback transaction'
+      );
     } catch (err: any) {
-      console.error('[submitCaseFeedback] Firestore error:', err);
-      return { success: false, error: err.message || 'Failed to submit feedback' };
+      console.error('[submitCaseFeedback] Firestore error:', err?.code || err?.message || err);
+      return {
+        success: false,
+        error:
+          err?.code === 'permission-denied'
+            ? 'Permission denied while saving feedback. Ensure this case is Completed and belongs to your signed-in account.'
+            : err?.message || 'Failed to submit feedback. Please try again.',
+      };
     }
   }
 
+  const fullFeedback: EmergencyFeedback = stripUndefinedDeep({
+    id: feedbackId,
+    caseId,
+    patientUid: resolvedPatientUid,
+    patientName: feedbackData.patientName?.trim() || 'Patient',
+    overallRating: overallScore,
+    hospitalRating: hospitalProviderScore,
+    ...(hospitalName ? { hospitalName } : {}),
+    ...(ambulanceScore !== null ? { ambulanceRating: ambulanceScore } : {}),
+    ...(ambulanceName ? { ambulanceName } : {}),
+    responseTimeSatisfaction: responseTimeToLabel(responseTimeScore),
+    comments: commentsClean,
+    submittedAt: feedbackData.submittedAt || now,
+    createdAt: now,
+  });
+
+  // Update local store AFTER Firestore transaction succeeds
+  dataStore.addFeedback(fullFeedback);
   return { success: true, id: feedbackId };
 }
 
 export function subscribeFeedbackFromFirestore(
   onFeedback: (feedbackList: EmergencyFeedback[]) => void,
-  onError?: (msg: string) => void
+  onError?: (msg: string) => void,
+  patientUid?: string
 ): Unsubscribe {
   if (!isFirebaseConfigured || !db) {
-    onFeedback(dataStore.getFeedback());
+    const local = patientUid
+      ? dataStore.getFeedback().filter((f) => f.patientUid === patientUid)
+      : dataStore.getFeedback();
+    onFeedback(local);
     return () => {};
   }
 
+  const targetQuery = patientUid
+    ? query(collection(db, 'feedback'), where('patientUid', '==', patientUid))
+    : collection(db, 'feedback');
+
   return onSnapshot(
-    collection(db, 'feedback'),
+    targetQuery,
     (snap) => {
       const records = snap.docs.map((docSnap) =>
         normalizeFeedback(docSnap.data() as Record<string, unknown>, docSnap.id)
       );
       records.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-      dataStore.feedback = records;
-      records.forEach((fb) => {
-        const c = dataStore.cases.find((item) => item.caseId === fb.caseId);
-        if (c) {
-          c.hasFeedback = true;
-          c.feedbackId = fb.id;
-          c.feedbackRating = fb.overallRating;
-        }
-      });
-      dataStore.notify();
+      if (patientUid) {
+        records.forEach((fb) => dataStore.addFeedback(fb));
+      } else {
+        dataStore.feedback = records;
+        records.forEach((fb) => {
+          const c = dataStore.cases.find((item) => item.caseId === fb.caseId);
+          if (c) {
+            c.hasFeedback = true;
+            c.feedbackId = fb.id;
+            c.feedbackRating = fb.overallRating;
+          }
+        });
+        dataStore.notify();
+      }
       onFeedback(records);
     },
     (err) => {
@@ -3014,16 +3308,31 @@ export async function getFeedbackForCaseFromFirestore(caseId: string): Promise<E
   if (local) return local;
 
   if (isFirebaseConfigured && db) {
-    try {
-      const docRef = doc(db, 'feedback', `fb-${caseId}`);
-      const snap = await getDoc(docRef);
-      if (snap.exists()) {
-        const fb = normalizeFeedback(snap.data() as Record<string, unknown>, snap.id);
-        dataStore.addFeedback(fb);
-        return fb;
+    // Production doc ID is `feedback/{caseId}` (matching CareBridge Web)
+    for (const candidateId of [caseId, `fb-${caseId}`]) {
+      try {
+        const docRef = doc(db, 'feedback', candidateId);
+        const snap = await withTimeout(getDoc(docRef), 5000, 'Fetch feedback doc');
+        if (snap.exists()) {
+          const fb = normalizeFeedback(snap.data() as Record<string, unknown>, snap.id);
+          dataStore.addFeedback(fb);
+          return fb;
+        }
+      } catch {
+        // Non-existent doc or rule check; continue
       }
-      const q = query(collection(db, 'feedback'), where('caseId', '==', caseId));
-      const qSnap = await getDocs(q);
+    }
+
+    try {
+      const uid = auth?.currentUser?.uid;
+      const q = uid
+        ? query(
+            collection(db, 'feedback'),
+            where('caseId', '==', caseId),
+            where('patientUid', '==', uid)
+          )
+        : query(collection(db, 'feedback'), where('caseId', '==', caseId));
+      const qSnap = await withTimeout(getDocs(q), 5000, 'Query case feedback');
       if (!qSnap.empty) {
         const first = qSnap.docs[0];
         const fb = normalizeFeedback(first.data() as Record<string, unknown>, first.id);
@@ -3031,7 +3340,7 @@ export async function getFeedbackForCaseFromFirestore(caseId: string): Promise<E
         return fb;
       }
     } catch (e) {
-      console.warn('[getFeedbackForCaseFromFirestore] error:', e);
+      console.warn('[getFeedbackForCaseFromFirestore] query note:', e);
     }
   }
 

@@ -1,43 +1,28 @@
 WEBVTT
 
-00:00.000 --> 00:18.000
-Welcome to CareBridge — the unified emergency healthcare resource coordination platform.
+00:00:00.000 --> 00:00:05.000
+Welcome to CareBridge — connecting emergency patients, hospitals, blood banks, oxygen depots, and ambulances in real time.
 
-00:18.000 --> 00:42.000
-Stage 1: Register as a Patient or Attendant, verify your email address, and sign in securely to access your dashboard.
+00:00:05.000 --> 00:00:12.000
+Step 1: Patient registration and login. Click Sign Up, select Patient or Patient Attendant, enter your details, and sign in to open your emergency dashboard.
 
-00:42.000 --> 01:00.000
-Stage 2: Tap Create Case to start rapid emergency intake with patient details, symptoms, and triage priority.
+00:00:12.000 --> 00:00:19.000
+Step 2: Creating an emergency case. Click New Emergency Case, enter patient details, symptoms, urgency level, and incident address to generate a unique Case ID.
 
-01:00.000 --> 01:18.000
-Provide the exact incident address or capture live GPS coordinates so responders locate the patient immediately.
+00:00:19.000 --> 00:00:26.000
+Step 3: Selecting required resources. Choose all critical resources needed — hospital beds, ICU facilities, blood units by blood group, medical oxygen, ambulance, or doctor assistance.
 
-01:18.000 --> 01:36.000
-Stage 3: Select required medical resources — General Hospital Beds, ICU facilities, Blood Units, Oxygen, and Ambulance.
+00:00:26.000 --> 00:00:33.000
+Step 4: Selecting an available hospital. Compare nearby verified hospitals with live bed and ICU availability, check distance and directions, and select the best facility.
 
-01:36.000 --> 01:55.000
-Specify exact blood group, unit count, oxygen cylinder or concentrator type, and ALS or BLS ambulance level.
+00:00:33.000 --> 00:00:40.000
+Step 5: Tracking emergency requests. Monitor real-time status updates for every requested resource, follow 7-step ambulance telemetry, and receive instant dashboard notifications.
 
-01:55.000 --> 02:14.000
-Stage 4: Browse nearby verified hospitals sorted by proximity, live vacant bed capacity, and estimated arrival time.
+00:00:40.000 --> 00:00:47.000
+Step 6: Provider request acceptance. Verified hospitals, blood banks, oxygen depots, and ambulance fleets review incoming requests and accept to confirm capacity immediately.
 
-02:14.000 --> 02:32.000
-Preview directions and confirm the receiving hospital facility directly from the live telemetry directory.
+00:00:47.000 --> 00:00:54.000
+Step 7: Admin coordination and resource fulfilment. Central coordinators assign or reassign providers, advance emergency statuses through completion, and review optional patient feedback.
 
-02:32.000 --> 02:50.000
-Stage 5: Track your emergency request in real time across every lifecycle stage from submission to completion.
-
-02:50.000 --> 03:08.000
-Follow live ambulance dispatch milestones — Dispatched, En Route, Arrived, Picked Up, In Transit, and Delivered.
-
-03:08.000 --> 03:26.000
-Stage 6: Hospitals, blood banks, oxygen depots, and ambulance fleets review incoming triage details and accept requests.
-
-03:26.000 --> 03:45.000
-Providers reserve beds, cross-match blood units, and confirm dispatch readiness with instant patient notifications.
-
-03:45.000 --> 04:02.000
-Stage 7: Central Emergency Coordinators oversee multi-provider allocation and ensure zero delays in critical care.
-
-04:02.000 --> 04:15.000
-Once the emergency case is completed, submit your care rating and feedback to help improve response quality.
+00:00:54.000 --> 00:00:58.000
+CareBridge — coordinate faster when seconds count. For life-threatening emergencies requiring national public dispatch, dial 108 or 112 immediately.

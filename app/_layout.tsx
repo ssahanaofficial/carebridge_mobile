@@ -4,6 +4,7 @@ import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AuthProvider, useAuth } from '../context/AuthContext';
 import { Colors } from '../constants/colors';
+import { isPatientAuthRole } from '../utils/passwordValidation';
 
 function getRoleDashboardRoute(role?: string) {
   switch (role) {
@@ -42,9 +43,12 @@ function AuthNavigationGuard() {
     const isAuthGroup = rootSegment === '(auth)';
     const isVerifyScreen = isAuthGroup && subSegment === 'verify-email';
     const isPatientGroup = rootSegment === '(patient)';
+    const isAdminGroup = rootSegment === '(admin)';
+    const isProviderGroup = rootSegment === '(provider)';
+    const isCommonGroup = rootSegment === '(common)';
     const isLanding = !rootSegment || rootSegment === 'index';
 
-    // 1. Unverified patient account: block Patient Dashboard & auth forms -> force Verify Email screen
+    // 1. Unverified patient account: block all protected routes & auth forms -> force Verify Email screen
     if (pendingVerificationUser && !currentUser) {
       if (!isVerifyScreen && !isLanding) {
         router.replace('/(auth)/verify-email');
@@ -52,19 +56,31 @@ function AuthNavigationGuard() {
       return;
     }
 
-    // 2. Signed-out user somehow sitting on Verify Email -> return to Sign In
+    // 2. Signed-out user attempting to access protected routes -> return to Sign In
     if (!currentUser && !pendingVerificationUser) {
-      if (isVerifyScreen) {
-        router.replace('/(auth)/login');
-      } else if (isPatientGroup) {
+      if (isVerifyScreen || isPatientGroup || isAdminGroup || isProviderGroup || isCommonGroup) {
         router.replace('/(auth)/login');
       }
       return;
     }
 
-    // 3. Verified / authenticated user still on any (auth) screen -> route to their role dashboard
-    if (currentUser && isAuthGroup) {
-      router.replace(getRoleDashboardRoute(currentUser.role));
+    // 3. Authenticated user: route away from auth screens and enforce role boundaries
+    if (currentUser) {
+      if (isAuthGroup) {
+        router.replace(getRoleDashboardRoute(currentUser.role));
+        return;
+      }
+      if (isAdminGroup && currentUser.role !== 'admin') {
+        router.replace(getRoleDashboardRoute(currentUser.role));
+        return;
+      }
+      if (isPatientGroup && !isPatientAuthRole(currentUser.role)) {
+        router.replace(getRoleDashboardRoute(currentUser.role));
+        return;
+      }
+      if (isProviderGroup && (currentUser.role === 'admin' || isPatientAuthRole(currentUser.role))) {
+        router.replace(getRoleDashboardRoute(currentUser.role));
+      }
     }
   }, [currentUser, pendingVerificationUser, loading, segments, router]);
 

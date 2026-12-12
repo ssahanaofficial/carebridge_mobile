@@ -101,18 +101,22 @@ export default function PatientDashboard() {
       setLiveHospitals(list);
     });
 
-    // Subscribe to feedback updates to update completed cases
-    const unsubscribeFeedback = subscribeFeedbackFromFirestore(() => {
-      setCases((prev) =>
-        prev.map((c) => {
-          const fb = dataStore.getFeedbackForCase(c.caseId);
-          if (fb) {
-            return { ...c, hasFeedback: true, feedbackId: fb.id, feedbackRating: fb.overallRating };
-          }
-          return c;
-        })
-      );
-    });
+    // Subscribe to feedback updates for this patient to update completed cases
+    const unsubscribeFeedback = subscribeFeedbackFromFirestore(
+      () => {
+        setCases((prev) =>
+          prev.map((c) => {
+            const fb = dataStore.getFeedbackForCase(c.caseId);
+            if (fb) {
+              return { ...c, hasFeedback: true, feedbackId: fb.id, feedbackRating: fb.overallRating };
+            }
+            return c;
+          })
+        );
+      },
+      undefined,
+      currentUser.uid
+    );
 
     return () => {
       unsubscribeCases();
@@ -204,7 +208,7 @@ export default function PatientDashboard() {
         <View style={styles.welcomeBanner}>
           <View style={styles.welcomeTextCol}>
             <Text style={styles.welcomeGreeting}>
-              Hello, <Text style={styles.welcomeName}>{currentUser?.displayName || 'Sahana S.'}</Text>
+              Hello, <Text style={styles.welcomeName}>{currentUser?.displayName || 'Patient'}</Text>
             </Text>
             <Text style={styles.welcomeRole}>
               {currentUser?.role === 'patient' ? 'Patient Medical Portal' : 'Patient Attendant Emergency Portal'}

@@ -315,7 +315,11 @@ export default function AmbulanceScreen() {
     !isAccepted(status) && !isRejected(status);
 
   const activeRequests = requests.filter(
-    (r) => r.assignedAt || r.assignmentCoordinatorUid || String(r.status).toUpperCase() !== 'REQUESTED'
+    (r) =>
+      Boolean(r.details?.isSos) ||
+      Boolean(r.assignedAt) ||
+      Boolean(r.assignmentCoordinatorUid) ||
+      String(r.status).toUpperCase() !== 'REQUESTED'
   );
   const pendingRequests = activeRequests.filter((r) => isActionRequired(r.status));
   const activeTrips = trips.filter((t) => t.status !== 'completed');
@@ -518,8 +522,8 @@ export default function AmbulanceScreen() {
               <Text style={{ fontSize: 12, color: Colors.textMuted }}>No vehicles registered yet in fleet.</Text>
             </View>
           ) : (
-            (profile?.vehicles || []).map((veh) => (
-              <View key={veh.vehicleId} style={styles.vehicleRow}>
+            (profile?.vehicles || []).map((veh, idx) => (
+              <View key={`${veh.vehicleId || 'veh'}-${idx}`} style={styles.vehicleRow}>
               <View style={{ flex: 1 }}>
                 <View style={styles.rowWrap}>
                   <Text style={styles.vehicleIdText}>{veh.vehicleId}</Text>

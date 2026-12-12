@@ -82,9 +82,9 @@ export default function PatientLinksScreen() {
       const linkId = `${currentUser?.uid || 'att'}_${pUid}`;
       const newLink: PatientLink = {
         id: linkId,
-        attendantUid: currentUser?.uid || 'patient-demo-01',
-        attendantName: currentUser?.displayName || 'Sahana S.',
-        attendantEmail: currentUser?.email || 'sahana2006@gmail.com',
+        attendantUid: currentUser?.uid || '',
+        attendantName: currentUser?.displayName || 'Attendant',
+        attendantEmail: currentUser?.email || '',
         patientUid: pUid,
         patientName: patientName.trim(),
         relationship: relation.trim(),

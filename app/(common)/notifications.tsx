@@ -22,7 +22,13 @@ import {
   Star,
 } from 'lucide-react-native';
 import { useAuth } from '../../context/AuthContext';
-import { dataStore, subscribeNotificationsForUserFromFirestore } from '../../services/dataService';
+import {
+  dataStore,
+  subscribeNotificationsForUserFromFirestore,
+  markNotificationReadInFirestore,
+  markAllNotificationsReadInFirestore,
+} from '../../services/dataService';
+import { isPatientAuthRole } from '../../utils/passwordValidation';
 import { Header } from '../../components/common/Header';
 import { Colors } from '../../constants/colors';
 import type { NotificationItem } from '../../types';
@@ -32,12 +38,10 @@ export default function NotificationsScreen() {
   const { currentUser } = useAuth();
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(Boolean(currentUser));
 
   useEffect(() => {
     if (!currentUser) {
-      setNotifications([]);
-      setLoading(false);
       return;
     }
 
@@ -51,17 +55,17 @@ export default function NotificationsScreen() {
   }, [currentUser]);
 
   const handleMarkAsRead = (id: string) => {
-    dataStore.markNotificationRead(id);
+    void markNotificationReadInFirestore(id);
     setNotifications((prev) =>
-      prev.map((n) => (n.id === id ? { ...n, read: true } : n))
+      prev.map((n) => (n.id === id ? { ...n, isRead: true, read: true } : n))
     );
   };
 
   const handleMarkAllRead = () => {
-    notifications.forEach((n) => {
-      if (!n.read) dataStore.markNotificationRead(n.id);
-    });
-    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    if (currentUser?.uid) {
+      void markAllNotificationsReadInFirestore(currentUser.uid);
+    }
+    setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true, read: true })));
   };
 
   const handleClearNotifications = () => {
@@ -69,7 +73,8 @@ export default function NotificationsScreen() {
     setNotifications([]);
   };
 
-  const unreadCount = notifications.filter((n) => !n.read).length;
+  const isUnread = (n: NotificationItem) => !n.isRead && !n.read;
+  const unreadCount = notifications.filter(isUnread).length;
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
@@ -134,25 +139,30 @@ export default function NotificationsScreen() {
           </View>
         ) : (
           <View style={styles.notifList}>
-            {notifications.map((item) => (
+            {notifications.map((item) => {
+              const targetCaseId = item.caseId || item.relatedCaseId || item.emergencyId;
+              const unread = isUnread(item);
+              const canOpenPatientRoute = isPatientAuthRole(currentUser?.role);
+
+              return (
               <TouchableOpacity
                 key={item.id}
                 style={[
                   styles.notifCard,
-                  !item.read && styles.notifUnread,
+                  unread && styles.notifUnread,
                 ]}
                 activeOpacity={0.8}
                 onPress={() => {
                   handleMarkAsRead(item.id);
-                  if (item.type === 'feedback_request' && item.caseId) {
+                  if (canOpenPatientRoute && item.type === 'feedback_request' && targetCaseId) {
                     router.push({
                       pathname: '/(patient)/feedback',
-                      params: { caseId: item.caseId },
+                      params: { caseId: targetCaseId },
                     });
-                  } else if (item.caseId) {
+                  } else if (canOpenPatientRoute && targetCaseId) {
                     router.push({
                       pathname: '/(patient)/case-details',
-                      params: { caseId: item.caseId },
+                      params: { caseId: targetCaseId },
                     });
                   }
                 }}
@@ -161,23 +171,23 @@ export default function NotificationsScreen() {
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
                     {item.type === 'feedback_request' ? (
                       <Star size={16} color="#D97706" fill="#F59E0B" />
-                    ) : item.type === 'emergency' ? (
+                    ) : item.type === 'emergency' || item.type === 'emergency_alert' ? (
                       <AlertCircle size={16} color="#DC2626" />
-                    ) : item.type === 'assignment' ? (
+                    ) : item.type === 'assignment' || item.type === 'request_accepted' ? (
                       <CheckCircle2 size={16} color="#059669" />
                     ) : (
                       <Info size={16} color="#00707E" />
                     )}
                     <Text style={styles.notifTitle}>{item.title}</Text>
                   </View>
-                  {!item.read && <View style={styles.unreadDot} />}
+                  {unread && <View style={styles.unreadDot} />}
                 </View>
 
                 <Text style={styles.notifMessage}>{item.message}</Text>
 
                 <View style={styles.cardFooter}>
-                  {item.caseId && (
-                    <Text style={styles.caseBadge}>Case: {item.caseId}</Text>
+                  {targetCaseId && (
+                    <Text style={styles.caseBadge}>Case: {targetCaseId}</Text>
                   )}
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginLeft: 'auto' }}>
                     <Clock size={11} color="#94A3B8" />
@@ -192,7 +202,8 @@ export default function NotificationsScreen() {
                   </View>
                 </View>
               </TouchableOpacity>
-            ))}
+              );
+            })}
           </View>
         )}
       </ScrollView>

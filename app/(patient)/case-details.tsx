@@ -7,13 +7,12 @@ import {
   TouchableOpacity,
   Modal,
   Alert,
-  Clipboard,
   ActivityIndicator,
   Platform,
 } from 'react-native';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { doc, onSnapshot } from 'firebase/firestore';
+import { doc, onSnapshot, setDoc, serverTimestamp } from 'firebase/firestore';
 import { db, isFirebaseConfigured } from '../../configuration/firebase';
 import { useAuth } from '../../context/AuthContext';
 import {
@@ -51,10 +50,13 @@ export default function CaseDetailsScreen() {
   const { caseId } = useLocalSearchParams<{ caseId: string }>();
   const { currentUser } = useAuth();
 
-  const [emergencyCase, setEmergencyCase] = useState<EmergencyCase | null>(null);
-  const [requests, setRequests] = useState<ResourceRequest[]>([]);
+  const initialLocalCase = caseId ? dataStore.getCase(caseId) || null : null;
+  const [emergencyCase, setEmergencyCase] = useState<EmergencyCase | null>(initialLocalCase);
+  const [requests, setRequests] = useState<ResourceRequest[]>(() =>
+    caseId ? dataStore.getRequests().filter((r) => r.caseId === caseId) : []
+  );
   const [copied, setCopied] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initialLocalCase);
 
   // Additional Resource Request Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -66,25 +68,23 @@ export default function CaseDetailsScreen() {
   useEffect(() => {
     if (!caseId) return;
 
-    // Load initial from local store
-    const local = dataStore.getCase(caseId);
-    if (local) {
-      setEmergencyCase(local);
-      setRequests(dataStore.getRequests().filter((r) => r.caseId === caseId));
-      setLoading(false);
-    }
-
     // Subscribe to real-time Firestore updates for this case
     let unsubscribeCase = () => {};
     if (isFirebaseConfigured && db) {
       try {
-        unsubscribeCase = onSnapshot(doc(db, 'cases', caseId), (snap) => {
-          if (snap.exists()) {
-            const data = normalizeEmergencyCase(snap.data(), snap.id);
-            setEmergencyCase(data);
+        unsubscribeCase = onSnapshot(
+          doc(db, 'cases', caseId),
+          (snap) => {
+            if (snap.exists()) {
+              const data = normalizeEmergencyCase(snap.data(), snap.id);
+              setEmergencyCase(data);
+            }
+            setLoading(false);
+          },
+          () => {
             setLoading(false);
           }
-        });
+        );
       } catch (e) {
         console.warn('[CaseDetails] Snapshot note:', e);
       }
@@ -104,7 +104,9 @@ export default function CaseDetailsScreen() {
 
   const copyCaseId = () => {
     if (!caseId) return;
-    Clipboard.setString(caseId);
+    if (Platform.OS === 'web' && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(caseId).catch(() => {});
+    }
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -116,13 +118,14 @@ export default function CaseDetailsScreen() {
     try {
       const now = new Date().toISOString();
       const requestId = `REQ-${caseId}-${additionalResourceType}-${Date.now().toString(36)}`;
+      const uid = currentUser?.uid || emergencyCase?.patientUid || '';
       const newReq: ResourceRequest = {
         requestId,
         caseId,
-        patientUid: emergencyCase?.patientUid || currentUser?.uid || '',
-        requesterUid: currentUser?.uid || emergencyCase?.patientUid || '',
+        patientUid: uid,
+        requesterUid: uid,
         patientName: emergencyCase?.patientName || 'Emergency Patient',
-        providerUid: '',
+        providerUid: 'pending_coordinator_assignment',
         providerName: 'Pending Coordinator Assignment',
         resourceType: additionalResourceType,
         details: { notes: additionalNotes.trim() },
@@ -132,8 +135,15 @@ export default function CaseDetailsScreen() {
       };
 
       if (isFirebaseConfigured && db) {
-        const { setDoc } = await import('firebase/firestore');
-        await setDoc(doc(db, 'requests', requestId), newReq);
+        await setDoc(
+          doc(db, 'requests', requestId),
+          {
+            ...newReq,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
       }
 
       dataStore.requests.unshift(newReq);
@@ -164,27 +174,29 @@ export default function CaseDetailsScreen() {
     );
   }
 
-  const c: EmergencyCase = emergencyCase || {
-    caseId: caseId || 'CB-20261121-0042',
-    patientUid: currentUser?.uid || '',
-    patientName: 'Emergency Patient',
-    patientAge: 42,
-    patientGender: 'Male',
-    patientBloodGroup: 'B+',
-    patientCondition: 'Acute cardiac distress',
-    conditionSummary: 'Acute cardiac distress',
-    incidentAddress: 'Vidyanagar, PB Road, Hubballi, Karnataka',
-    location: { address: 'Vidyanagar, PB Road, Hubballi, Karnataka' },
-    status: 'REQUESTED',
-    urgencyLevel: 'immediate',
-    createdAt: new Date().toISOString(),
-    matchedHospitalName: 'KIMS Super Specialty Hospital',
-    assignedHospitalName: 'KIMS Super Specialty Hospital',
-    attendant: { name: 'Suresh Deshpande', relation: 'Brother', phone: '+91 98451 98765' },
-    attendantName: 'Suresh Deshpande',
-    attendantRelation: 'Brother',
-    attendantPhone: '+91 98451 98765',
-  };
+  if (!emergencyCase) {
+    return (
+      <SafeAreaView style={styles.container}>
+        <Header />
+        <View style={styles.centerContainer}>
+          <Text style={{ fontSize: 16, fontWeight: '700', color: Colors.text, marginBottom: 6 }}>
+            Emergency Case Not Found
+          </Text>
+          <Text style={{ fontSize: 13, color: Colors.textMuted, textAlign: 'center', marginBottom: 16 }}>
+            We could not load details for case {caseId || '(unknown)'}. Please return to your dashboard.
+          </Text>
+          <Button
+            title="Back to Dashboard"
+            onPress={() => router.replace('/(patient)')}
+            variant="primary"
+            size="md"
+          />
+        </View>
+      </SafeAreaView>
+    );
+  }
+
+  const c: EmergencyCase = emergencyCase;
 
   return (
     <SafeAreaView style={styles.container}>
@@ -306,7 +318,13 @@ export default function CaseDetailsScreen() {
           <View style={styles.dossierRow}>
             <Text style={styles.dossierLabel}>Attendant:</Text>
             <Text style={styles.dossierValue}>
-              {c.attendant?.name || c.attendantName || 'Suresh Deshpande'} ({c.attendant?.relation || c.attendantRelation || 'Attendant'}) • {c.attendant?.phone || c.attendantPhone || '+91 98451 98765'}
+              {c.attendant?.name || c.attendantName || 'Not provided'}
+              {c.attendant?.relation || c.attendantRelation
+                ? ` (${c.attendant?.relation || c.attendantRelation})`
+                : ''}
+              {c.attendant?.phone || c.attendantPhone
+                ? ` • ${c.attendant?.phone || c.attendantPhone}`
+                : ''}
             </Text>
           </View>
 

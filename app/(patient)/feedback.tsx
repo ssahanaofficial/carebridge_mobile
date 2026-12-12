@@ -71,6 +71,7 @@ export default function PatientFeedbackScreen() {
   const [comments, setComments] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
   const [submittedSuccess, setSubmittedSuccess] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   useEffect(() => {
     let isMounted = true;
@@ -147,6 +148,7 @@ export default function PatientFeedbackScreen() {
       return;
     }
 
+    setSubmitError(null);
     setSubmitting(true);
 
     const hospitalName =
@@ -155,30 +157,45 @@ export default function PatientFeedbackScreen() {
       undefined;
 
     const ambulanceName =
-      emergencyCase?.assignedAmbulanceName ||
-      undefined;
+      emergencyCase?.assignedAmbulanceName &&
+      emergencyCase.assignedAmbulanceName !== 'Pending Coordinator Dispatch'
+        ? emergencyCase.assignedAmbulanceName
+        : undefined;
 
-    const result = await submitCaseFeedback({
-      caseId,
-      patientUid: emergencyCase?.patientUid || currentUser?.uid || '',
-      patientName: emergencyCase?.patientName || currentUser?.displayName || 'Patient',
-      overallRating,
-      hospitalRating: hospitalRating || undefined,
-      hospitalName,
-      ambulanceRating: includeAmbulance ? ambulanceRating : undefined,
-      ambulanceName: includeAmbulance ? ambulanceName : undefined,
-      responseTimeSatisfaction,
-      comments: comments.trim(),
-    });
+    try {
+      const result = await submitCaseFeedback({
+        caseId,
+        patientUid: emergencyCase?.patientUid || currentUser?.uid || '',
+        patientName: emergencyCase?.patientName || currentUser?.displayName || 'Patient',
+        submittedByName: currentUser?.displayName || emergencyCase?.patientName || 'Patient',
+        submittedByRole: currentUser?.role || 'patient',
+        overallRating,
+        hospitalRating: hospitalRating || overallRating,
+        hospitalUid: emergencyCase?.assignedHospitalUid,
+        hospitalName,
+        ambulanceApplicable: includeAmbulance,
+        ambulanceUid: includeAmbulance ? emergencyCase?.assignedAmbulanceUid : undefined,
+        ambulanceRating: includeAmbulance ? ambulanceRating : undefined,
+        ambulanceName: includeAmbulance ? ambulanceName : undefined,
+        responseTimeSatisfaction,
+        comments: comments.trim(),
+      });
 
-    setSubmitting(false);
-
-    if (result.success) {
-      setSubmittedSuccess(true);
-      const savedFb = dataStore.getFeedbackForCase(caseId);
-      if (savedFb) setExistingFeedback(savedFb);
-    } else {
-      Alert.alert('Submission Error', result.error || 'Failed to submit feedback.');
+      if (result.success) {
+        setSubmittedSuccess(true);
+        const savedFb = dataStore.getFeedbackForCase(caseId);
+        if (savedFb) setExistingFeedback(savedFb);
+      } else {
+        const msg = result.error || 'Failed to submit feedback.';
+        setSubmitError(msg);
+        Alert.alert('Submission Error', msg);
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Unexpected error while submitting feedback. Please try again.';
+      setSubmitError(msg);
+      Alert.alert('Submission Error', msg);
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -255,7 +272,7 @@ export default function PatientFeedbackScreen() {
               {comments.trim().length > 0 && (
                 <View style={[styles.thankYouRow, { flexDirection: 'column', alignItems: 'flex-start', gap: 4 }]}>
                   <Text style={styles.thankYouLabel}>Your Comments:</Text>
-                  <Text style={styles.thankYouCommentText}>"{comments.trim()}"</Text>
+                  <Text style={styles.thankYouCommentText}>&ldquo;{comments.trim()}&rdquo;</Text>
                 </View>
               )}
             </View>
@@ -332,7 +349,7 @@ export default function PatientFeedbackScreen() {
             <View style={styles.metaItem}>
               <Text style={styles.metaItemLabel}>Patient</Text>
               <Text style={styles.metaItemVal} numberOfLines={1}>
-                {emergencyCase?.patientName || currentUser?.displayName || 'Sahana S.'}
+                {emergencyCase?.patientName || currentUser?.displayName || 'Patient'}
               </Text>
             </View>
             <View style={styles.metaItem}>
@@ -525,6 +542,28 @@ export default function PatientFeedbackScreen() {
             textAlignVertical="top"
           />
         </Card>
+
+        {/* Inline Submission Error Banner */}
+        {submitError && (
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+              backgroundColor: '#FEF2F2',
+              borderWidth: 1,
+              borderColor: '#FECACA',
+              borderRadius: 12,
+              padding: 12,
+              marginBottom: 12,
+            }}
+          >
+            <AlertCircle size={16} color="#DC2626" />
+            <Text style={{ flex: 1, fontSize: 12.5, color: '#B91C1C', fontWeight: '600' }}>
+              {submitError}
+            </Text>
+          </View>
+        )}
 
         {/* Bottom Submission Action */}
         <View style={styles.bottomActions}>

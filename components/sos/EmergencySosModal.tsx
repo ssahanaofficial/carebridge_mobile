@@ -414,6 +414,13 @@ export function EmergencySosModal({
                 )}
               </View>
 
+              {submissionError && (
+                <View style={styles.errorBanner}>
+                  <AlertCircle size={16} color="#B91C1C" />
+                  <Text style={styles.errorBannerText}>{submissionError}</Text>
+                </View>
+              )}
+
               {/* Prominent Send Emergency SOS Button */}
               <TouchableOpacity
                 style={[styles.sosSubmitBtn, isSubmitting ? styles.sosSubmitBtnDisabled : null]}
@@ -479,9 +486,30 @@ export function EmergencySosModal({
                 </View>
 
                 <Text style={styles.statusMessageText}>
-                  {liveCase?.assignedAmbulanceName && liveCase.assignedAmbulanceName !== 'Pending Coordinator Dispatch'
-                    ? `Assigned to ${liveCase.assignedAmbulanceName}. Provider alerted for immediate response.`
-                    : sosResult.statusMessage}
+                  {(() => {
+                    const liveStatus = String(liveCase?.status || '').toUpperCase();
+                    const assignedName =
+                      liveCase?.assignedAmbulanceName &&
+                      liveCase.assignedAmbulanceName !== 'Pending Coordinator Dispatch'
+                        ? liveCase.assignedAmbulanceName
+                        : sosResult.assignedProviderName;
+
+                    if (
+                      liveStatus === 'ACCEPTED' ||
+                      liveStatus === 'RESOURCE_CONFIRMED' ||
+                      liveStatus === 'DISPATCHED' ||
+                      liveStatus === 'IN_PROGRESS'
+                    ) {
+                      return `${assignedName || 'Ambulance Provider'} has ACCEPTED your SOS request and ambulance dispatch is underway.`;
+                    }
+                    if (liveStatus === 'COMPLETED') {
+                      return 'Emergency SOS case has been marked completed.';
+                    }
+                    if (assignedName) {
+                      return `Assigned to ${assignedName}. Waiting for ambulance provider confirmation.`;
+                    }
+                    return sosResult.statusMessage;
+                  })()}
                 </Text>
               </View>
 
@@ -492,35 +520,52 @@ export function EmergencySosModal({
                   <Text style={styles.assignmentCardTitle}>Ambulance Dispatch Telemetry</Text>
                 </View>
 
-                {sosResult.ambulanceAssigned && sosResult.assignedProviderName ? (
-                  <View style={styles.providerDetailsStack}>
-                    <Text style={styles.providerNameText}>{sosResult.assignedProviderName}</Text>
-                    <Text style={styles.providerMetaText}>
-                      Vehicle: <Text style={{ fontWeight: '700' }}>ALS Advanced Life Support</Text> • 24/7 Verified Fleet
-                    </Text>
+                {(() => {
+                  const activeProviderName =
+                    liveCase?.assignedAmbulanceName &&
+                    liveCase.assignedAmbulanceName !== 'Pending Coordinator Dispatch'
+                      ? liveCase.assignedAmbulanceName
+                      : sosResult.ambulanceAssigned
+                      ? sosResult.assignedProviderName
+                      : undefined;
+                  const liveStatus = String(liveCase?.status || '').toUpperCase();
+                  const isAcceptedLive =
+                    liveStatus === 'ACCEPTED' ||
+                    liveStatus === 'RESOURCE_CONFIRMED' ||
+                    liveStatus === 'DISPATCHED' ||
+                    liveStatus === 'IN_PROGRESS';
 
-                    {sosResult.assignedProviderPhone && (
-                      <TouchableOpacity
-                        style={styles.callProviderBtn}
-                        onPress={() => handleCallProvider(sosResult.assignedProviderPhone)}
-                        activeOpacity={0.8}
-                      >
-                        <Phone size={14} color="#FFFFFF" />
-                        <Text style={styles.callProviderBtnText}>Call Driver: {sosResult.assignedProviderPhone}</Text>
-                      </TouchableOpacity>
-                    )}
-                  </View>
-                ) : (
-                  <View style={styles.noAmbulanceBox}>
-                    <AlertTriangle size={18} color="#B45309" />
-                    <View style={{ flex: 1 }}>
-                      <Text style={styles.noAmbulanceTitle}>Assistance Not Yet Confirmed</Text>
-                      <Text style={styles.noAmbulanceDesc}>
-                        No verified ambulance was immediately available nearby. Central Command Dispatch is actively routing external regional units.
+                  return activeProviderName ? (
+                    <View style={styles.providerDetailsStack}>
+                      <Text style={styles.providerNameText}>{activeProviderName}</Text>
+                      <Text style={styles.providerMetaText}>
+                        Vehicle: <Text style={{ fontWeight: '700' }}>ALS Advanced Life Support</Text> •{' '}
+                        {isAcceptedLive ? 'Accepted & Dispatched' : 'Awaiting Provider Acceptance'}
                       </Text>
+
+                      {sosResult.assignedProviderPhone && (
+                        <TouchableOpacity
+                          style={styles.callProviderBtn}
+                          onPress={() => handleCallProvider(sosResult.assignedProviderPhone)}
+                          activeOpacity={0.8}
+                        >
+                          <Phone size={14} color="#FFFFFF" />
+                          <Text style={styles.callProviderBtnText}>Call Driver: {sosResult.assignedProviderPhone}</Text>
+                        </TouchableOpacity>
+                      )}
                     </View>
-                  </View>
-                )}
+                  ) : (
+                    <View style={styles.noAmbulanceBox}>
+                      <AlertTriangle size={18} color="#B45309" />
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.noAmbulanceTitle}>Awaiting Coordinator Assignment</Text>
+                        <Text style={styles.noAmbulanceDesc}>
+                          Your Emergency SOS case ({sosResult.caseId}) has been created and sent to Central Command Dispatch to assign the nearest available ambulance.
+                        </Text>
+                      </View>
+                    </View>
+                  );
+                })()}
               </View>
 
               {/* Incident Scene Pickup Coordinates */}

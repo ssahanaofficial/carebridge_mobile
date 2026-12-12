@@ -40,7 +40,8 @@
         {
           "locationAlwaysAndWhenInUsePermission": "CareBridge requires GPS access to locate nearby emergency hospitals, beds, and dispatch services within a 2 km radius."
         }
-      ]
+      ],
+      "expo-video"
     ],
     "extra": {
       "router": {

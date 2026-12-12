@@ -6,12 +6,14 @@ import {
   Modal,
   TouchableOpacity,
   ScrollView,
+  Image,
   Platform,
-  Linking,
   ActivityIndicator,
+  useWindowDimensions,
   type GestureResponderEvent,
   type LayoutChangeEvent,
 } from 'react-native';
+import { useVideoPlayer, VideoView } from 'expo-video';
 import {
   X,
   Play,
@@ -23,20 +25,23 @@ import {
   Subtitles,
   BookOpen,
   CheckCircle2,
-  ExternalLink,
-  HelpCircle,
   RotateCcw,
   AlertTriangle,
-  Sparkles,
+  Video,
 } from 'lucide-react-native';
 import {
   GUIDE_VIDEO_CONFIG,
   type GuideVideoChapter,
+  type GuideChapterRole,
   isExternalMediaUrl,
   formatVideoTime,
   getChapterIndexAtTime,
   getActiveCaptionAtTime,
 } from '../../configuration/guideVideo';
+
+// Bundled official CareBridge walkthrough assets for offline & Expo Go native playback
+const BUNDLED_GUIDE_VIDEO = require('../../public/media/carebridge-how-to-use.mp4');
+const BUNDLED_GUIDE_POSTER = require('../../public/media/carebridge-how-to-use-poster.png');
 
 interface GuideVideoModalProps {
   visible: boolean;
@@ -44,46 +49,231 @@ interface GuideVideoModalProps {
   videoUrl?: string;
 }
 
+interface NativePlayerControls {
+  togglePlay: () => void;
+  seekTo: (seconds: number, autoPlay?: boolean) => void;
+  setMuted: (muted: boolean) => void;
+  enterFullscreen: () => void;
+  retry: () => void;
+}
+
+interface NativeGuideVideoStageProps {
+  source: number | string;
+  isMuted: boolean;
+  hasStarted: boolean;
+  onControlsReady: (controls: NativePlayerControls | null) => void;
+  onTimeUpdate: (time: number) => void;
+  onDurationLoaded: (duration: number) => void;
+  onPlayingChange: (playing: boolean) => void;
+  onBufferingChange: (buffering: boolean) => void;
+  onError: (message: string) => void;
+  onFirstFrame: () => void;
+}
+
+/**
+ * Native iOS / Android hardware-accelerated video player using expo-video.
+ * Mounted only when the modal is visible on native platforms so native AVPlayer/ExoPlayer
+ * is cleanly released when the modal closes.
+ */
+function NativeGuideVideoStage({
+  source,
+  isMuted,
+  hasStarted,
+  onControlsReady,
+  onTimeUpdate,
+  onDurationLoaded,
+  onPlayingChange,
+  onBufferingChange,
+  onError,
+  onFirstFrame,
+}: NativeGuideVideoStageProps) {
+  const videoViewRef = useRef<VideoView | null>(null);
+  const [fallbackUsed, setFallbackUsed] = useState(false);
+
+  const player = useVideoPlayer(source, (p) => {
+    p.loop = false;
+    p.muted = isMuted;
+    p.timeUpdateEventInterval = 0.25;
+  });
+
+  useEffect(() => {
+    const timeSub = player.addListener('timeUpdate', ({ currentTime }) => {
+      onTimeUpdate(currentTime);
+    });
+    const playSub = player.addListener('playingChange', ({ isPlaying }) => {
+      onPlayingChange(isPlaying);
+    });
+    const loadSub = player.addListener('sourceLoad', ({ duration }) => {
+      if (Number.isFinite(duration) && duration > 0) {
+        onDurationLoaded(duration);
+      }
+      onBufferingChange(false);
+    });
+    const statusSub = player.addListener('statusChange', ({ status, error }) => {
+      if (status === 'loading') {
+        onBufferingChange(true);
+      } else if (status === 'readyToPlay') {
+        onBufferingChange(false);
+        if (Number.isFinite(player.duration) && player.duration > 0) {
+          onDurationLoaded(player.duration);
+        }
+      } else if (status === 'error') {
+        onBufferingChange(false);
+        if (!fallbackUsed && typeof source !== 'string') {
+          setFallbackUsed(true);
+          void player.replaceAsync(GUIDE_VIDEO_CONFIG.remoteVideoUrl).catch(() => {
+            onError(error?.message || 'Unable to load the walkthrough video. Tap Retry Video.');
+          });
+          return;
+        }
+        onError(error?.message || 'Unable to load the walkthrough video. Tap Retry Video.');
+      }
+    });
+    const endSub = player.addListener('playToEnd', () => {
+      onPlayingChange(false);
+    });
+
+    return () => {
+      timeSub.remove();
+      playSub.remove();
+      loadSub.remove();
+      statusSub.remove();
+      endSub.remove();
+    };
+  }, [
+    player,
+    source,
+    fallbackUsed,
+    onTimeUpdate,
+    onDurationLoaded,
+    onPlayingChange,
+    onBufferingChange,
+    onError,
+  ]);
+
+  useEffect(() => {
+    const controls: NativePlayerControls = {
+      togglePlay: () => {
+        if (player.playing) {
+          player.pause();
+        } else {
+          if (player.duration > 0 && player.currentTime >= player.duration - 0.25) {
+            player.currentTime = 0;
+          }
+          player.play();
+        }
+      },
+      seekTo: (seconds: number, autoPlay = false) => {
+        player.currentTime = Math.max(0, seconds);
+        if (autoPlay && !player.playing) {
+          player.play();
+        }
+      },
+      setMuted: (muted: boolean) => {
+        player.muted = muted;
+      },
+      enterFullscreen: () => {
+        void videoViewRef.current?.enterFullscreen().catch(() => {});
+      },
+      retry: () => {
+        const retrySource = fallbackUsed ? GUIDE_VIDEO_CONFIG.remoteVideoUrl : source;
+        void player
+          .replaceAsync(retrySource)
+          .then(() => {
+            player.play();
+          })
+          .catch(() => {
+            onError('Unable to reload the walkthrough video. Please check your connection.');
+          });
+      },
+    };
+    onControlsReady(controls);
+    return () => onControlsReady(null);
+  }, [player, source, fallbackUsed, onControlsReady, onError]);
+
+  return (
+    <View style={styles.nativeVideoFill}>
+      <VideoView
+        ref={videoViewRef}
+        player={player}
+        style={styles.nativeVideoFill}
+        nativeControls={false}
+        contentFit="contain"
+        fullscreenOptions={{ enable: true }}
+        onFirstFrameRender={onFirstFrame}
+      />
+      {!hasStarted && (
+        <Image
+          source={BUNDLED_GUIDE_POSTER}
+          style={styles.posterImage}
+          resizeMode="cover"
+        />
+      )}
+    </View>
+  );
+}
+
+function getRoleBadgeStyles(role: GuideChapterRole) {
+  switch (role) {
+    case 'Healthcare Provider':
+      return { bg: '#DBEAFE', text: '#1D4ED8' };
+    case 'Admin / Coordinator':
+      return { bg: '#F3E8FF', text: '#7E22CE' };
+    default:
+      return { bg: '#CCFBF1', text: '#0F766E' };
+  }
+}
+
 export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalProps) {
-  const [overrideVideoUrl, setOverrideVideoUrl] = useState<string | null>(null);
+  const { width: windowWidth } = useWindowDimensions();
+  const isWideLayout = windowWidth >= 640;
+
+  const [overrideWebUrl, setOverrideWebUrl] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [activeChapterIndex, setActiveChapterIndex] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(GUIDE_VIDEO_CONFIG.durationSeconds);
   const [isPlaying, setIsPlaying] = useState(false);
-  // Bundled walkthrough video is visual-only (no audio track); keep muted toggle functional
-  const [isMuted, setIsMuted] = useState(GUIDE_VIDEO_CONFIG.isVisualOnly);
-  // Keep CC enabled by default because carebridge-how-to-use.mp4 is visual-only with WebVTT captions
+  const [hasStarted, setHasStarted] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  // Keep CC enabled by default because carebridge-how-to-use.mp4 is visual-only with synchronized WebVTT captions
   const [showCaptions, setShowCaptions] = useState(true);
+  const [showInstructions, setShowInstructions] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [trackCueText, setTrackCueText] = useState<string | null>(null);
   const [seekBarWidth, setSeekBarWidth] = useState(0);
 
-  const videoRef = useRef<any>(null);
+  const webVideoRef = useRef<any>(null);
   const playerShellRef = useRef<any>(null);
+  const nativeControlsRef = useRef<NativePlayerControls | null>(null);
   const pendingSeekRef = useRef<number | null>(null);
 
-  const activeVideoUrl = overrideVideoUrl || videoUrl || GUIDE_VIDEO_CONFIG.videoUrl;
-  const isExternal = isExternalMediaUrl(activeVideoUrl);
+  const activeWebUrl = overrideWebUrl || videoUrl || GUIDE_VIDEO_CONFIG.videoUrl;
+  const isExternalWebUrl = isExternalMediaUrl(activeWebUrl);
+  const activePosterUrl = isExternalWebUrl
+    ? GUIDE_VIDEO_CONFIG.remotePosterUrl
+    : GUIDE_VIDEO_CONFIG.posterUrl;
+  const nativeSource: number | string = videoUrl || BUNDLED_GUIDE_VIDEO;
+
   const effectiveDuration =
     Number.isFinite(duration) && duration > 0 ? duration : GUIDE_VIDEO_CONFIG.durationSeconds;
-
-  const activeChapter: GuideVideoChapter =
-    GUIDE_VIDEO_CONFIG.chapters[activeChapterIndex] || GUIDE_VIDEO_CONFIG.chapters[0];
 
   const activeCaptionText =
     trackCueText || getActiveCaptionAtTime(currentTime, GUIDE_VIDEO_CONFIG.cues);
 
   const handleCloseModal = useCallback(() => {
     setIsPlaying(false);
-    setOverrideVideoUrl(null);
+    setHasStarted(false);
+    setCurrentTime(0);
+    setActiveChapterIndex(0);
+    setOverrideWebUrl(null);
     setVideoError(null);
     setIsBuffering(false);
-    if (Platform.OS === 'web' && videoRef.current) {
+    if (Platform.OS === 'web' && webVideoRef.current) {
       try {
-        videoRef.current.pause();
+        webVideoRef.current.pause();
       } catch {
         // Ignore pause error on close
       }
@@ -91,18 +281,16 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
     onClose();
   }, [onClose]);
 
-  // Ensure HTML5 video pauses if modal is hidden externally
   useEffect(() => {
-    if (!visible && Platform.OS === 'web' && videoRef.current) {
+    if (!visible && Platform.OS === 'web' && webVideoRef.current) {
       try {
-        videoRef.current.pause();
+        webVideoRef.current.pause();
       } catch {
         // Ignore pause error
       }
     }
   }, [visible]);
 
-  // Listen to browser fullscreen changes on Web
   useEffect(() => {
     if (Platform.OS !== 'web' || typeof document === 'undefined') return;
     const handleFsChange = () => {
@@ -118,31 +306,11 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
     };
   }, []);
 
-  // Native playback simulation timer so iOS/Android Expo Go users can still play, scrub,
-  // read synchronized captions, and jump chapters cleanly without native video crashes
-  useEffect(() => {
-    if (Platform.OS === 'web' || !visible || !isPlaying) return;
-    const interval = setInterval(() => {
-      setCurrentTime((prev) => {
-        const next = prev + 0.5;
-        if (next >= effectiveDuration) {
-          setIsPlaying(false);
-          return effectiveDuration;
-        }
-        const matchedIdx = getChapterIndexAtTime(next);
-        setActiveChapterIndex(matchedIdx);
-        return next;
-      });
-    }, 500);
-    return () => clearInterval(interval);
-  }, [visible, isPlaying, effectiveDuration]);
-
-  // Keep native WebVTT textTracks synced to our styled bottom-of-viewport caption overlay
-  // (sets track.mode = 'hidden' so browser default cues don't overlap or double-render)
   const attachWebTextTrackListener = useCallback((videoEl: any) => {
     if (!videoEl || !videoEl.textTracks || videoEl.textTracks.length === 0) return;
     try {
       const track = videoEl.textTracks[0];
+      // Render our styled caption pill cleanly inside the 16:9 viewport without duplicate browser cues
       track.mode = 'hidden';
       const handleCueChange = () => {
         const activeCues = track.activeCues;
@@ -159,21 +327,51 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
     }
   }, []);
 
+  const handleNativeControlsReady = useCallback((controls: NativePlayerControls | null) => {
+    nativeControlsRef.current = controls;
+  }, []);
+
+  const handleNativeTimeUpdate = useCallback((time: number) => {
+    setCurrentTime(time);
+    const nextIdx = getChapterIndexAtTime(time);
+    setActiveChapterIndex((prev) => (prev === nextIdx ? prev : nextIdx));
+  }, []);
+
+  const handleNativeDurationLoaded = useCallback((dur: number) => {
+    setDuration(dur);
+  }, []);
+
+  const handleNativePlayingChange = useCallback((playing: boolean) => {
+    setIsPlaying(playing);
+    if (playing) {
+      setHasStarted(true);
+      setVideoError(null);
+    }
+  }, []);
+
+  const handleNativeFirstFrame = useCallback(() => {
+    setIsBuffering(false);
+  }, []);
+
+  const handleNativeError = useCallback((message: string) => {
+    setIsPlaying(false);
+    setVideoError(message);
+  }, []);
+
   const handleTogglePlay = useCallback(() => {
     if (videoError) return;
 
-    if (Platform.OS === 'web' && videoRef.current) {
-      const el = videoRef.current;
+    if (Platform.OS === 'web' && webVideoRef.current) {
+      const el = webVideoRef.current;
       if (el.paused || el.ended) {
         if (el.ended) {
           el.currentTime = 0;
           setCurrentTime(0);
         }
-        const playPromise = el.play();
-        if (playPromise && typeof playPromise.catch === 'function') {
-          playPromise.catch(() => {
-            setIsPlaying(false);
-          });
+        setHasStarted(true);
+        const p = el.play();
+        if (p && typeof p.catch === 'function') {
+          p.catch(() => setIsPlaying(false));
         }
       } else {
         el.pause();
@@ -181,20 +379,17 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
       return;
     }
 
-    setIsPlaying((prev) => {
-      if (!prev && currentTime >= effectiveDuration) {
-        setCurrentTime(0);
-        setActiveChapterIndex(0);
-      }
-      return !prev;
-    });
-  }, [videoError, currentTime, effectiveDuration]);
+    setHasStarted(true);
+    nativeControlsRef.current?.togglePlay();
+  }, [videoError]);
 
   const handleToggleMute = useCallback(() => {
     setIsMuted((prev) => {
       const next = !prev;
-      if (Platform.OS === 'web' && videoRef.current) {
-        videoRef.current.muted = next;
+      if (Platform.OS === 'web' && webVideoRef.current) {
+        webVideoRef.current.muted = next;
+      } else {
+        nativeControlsRef.current?.setMuted(next);
       }
       return next;
     });
@@ -205,9 +400,10 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
       const clamped = Math.max(0, Math.min(targetSeconds, effectiveDuration));
       setCurrentTime(clamped);
       setActiveChapterIndex(getChapterIndexAtTime(clamped));
+      if (autoPlay) setHasStarted(true);
 
-      if (Platform.OS === 'web' && videoRef.current) {
-        const el = videoRef.current;
+      if (Platform.OS === 'web' && webVideoRef.current) {
+        const el = webVideoRef.current;
         try {
           if (el.readyState >= 1) {
             el.currentTime = clamped;
@@ -221,9 +417,10 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
         } catch {
           pendingSeekRef.current = clamped;
         }
-      } else if (autoPlay) {
-        setIsPlaying(true);
+        return;
       }
+
+      nativeControlsRef.current?.seekTo(clamped, autoPlay);
     },
     [effectiveDuration, videoError]
   );
@@ -241,38 +438,31 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
   const handleRetryVideo = useCallback(() => {
     setVideoError(null);
     setTrackCueText(null);
-    setIsBuffering(Platform.OS === 'web');
+    setIsBuffering(true);
     setReloadKey((k) => k + 1);
 
     if (Platform.OS === 'web') {
-      // Allow new video element key to mount and reload cleanly
       setTimeout(() => {
-        if (videoRef.current) {
+        if (webVideoRef.current) {
           try {
-            videoRef.current.load();
-            const p = videoRef.current.play();
+            webVideoRef.current.load();
+            const p = webVideoRef.current.play();
             if (p && typeof p.catch === 'function') p.catch(() => {});
           } catch {
-            // Error handler will surface if load fails again
+            // Handled by onError
           }
         }
       }, 60);
+      return;
     }
-  }, []);
 
-  const handleUseBackupStream = useCallback(() => {
-    if (!GUIDE_VIDEO_CONFIG.backupVideoUrl) return;
-    setVideoError(null);
-    setTrackCueText(null);
-    setIsBuffering(Platform.OS === 'web');
-    setOverrideVideoUrl(GUIDE_VIDEO_CONFIG.backupVideoUrl);
-    setReloadKey((k) => k + 1);
+    nativeControlsRef.current?.retry();
   }, []);
 
   const handleFullscreen = useCallback(() => {
     if (Platform.OS === 'web') {
       const shellEl = playerShellRef.current;
-      const videoEl = videoRef.current;
+      const videoEl = webVideoRef.current;
       const doc: any = typeof document !== 'undefined' ? document : null;
       if (!doc) return;
 
@@ -300,14 +490,8 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
       return;
     }
 
-    // Native: open external stream if an http(s) URL is configured
-    const externalUrl = isExternalMediaUrl(activeVideoUrl)
-      ? activeVideoUrl
-      : GUIDE_VIDEO_CONFIG.backupVideoUrl;
-    if (externalUrl) {
-      Linking.openURL(externalUrl).catch(() => {});
-    }
-  }, [activeVideoUrl]);
+    nativeControlsRef.current?.enterFullscreen();
+  }, []);
 
   const handleNativeSeekPress = (event: GestureResponderEvent) => {
     if (seekBarWidth <= 0) return;
@@ -327,23 +511,18 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
     <Modal visible={visible} animationType="fade" transparent onRequestClose={handleCloseModal}>
       <View style={styles.modalOverlay}>
         <View style={styles.modalContainer}>
-          {/* Modal Header */}
+          {/* Sticky White Header matching CareBridge Web */}
           <View style={styles.modalHeader}>
+            <View style={styles.headerIconBox}>
+              <Video size={20} color="#0F766E" />
+            </View>
+
             <View style={styles.modalHeaderTitleCol}>
-              <View style={styles.badgeRow}>
-                <View style={styles.videoBadge}>
-                  <Play size={11} color="#0D9488" fill="#0D9488" />
-                  <Text style={styles.videoBadgeText}>CAREBRIDGE GUIDE</Text>
-                </View>
-                <Text style={styles.durationText}>{GUIDE_VIDEO_CONFIG.duration}</Text>
-                {GUIDE_VIDEO_CONFIG.isVisualOnly && (
-                  <View style={styles.visualOnlyPill}>
-                    <Text style={styles.visualOnlyText}>Captioned Walkthrough</Text>
-                  </View>
-                )}
-              </View>
-              <Text style={styles.modalTitle} numberOfLines={1}>
+              <Text style={styles.modalTitle} numberOfLines={2}>
                 {GUIDE_VIDEO_CONFIG.title}
+              </Text>
+              <Text style={styles.modalSubtitle} numberOfLines={2}>
+                {GUIDE_VIDEO_CONFIG.subtitle}
               </Text>
             </View>
 
@@ -352,27 +531,32 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
               onPress={handleCloseModal}
               activeOpacity={0.7}
               accessibilityRole="button"
-              accessibilityLabel="Close Guide Video"
+              accessibilityLabel="Close How to Use guide"
             >
-              <X size={20} color="#FFFFFF" />
+              <X size={20} color="#64748B" />
             </TouchableOpacity>
           </View>
 
-          <ScrollView style={styles.modalScroll} showsVerticalScrollIndicator={false}>
-            {/* Player Shell (16:9 Viewport + Docked Control Bar Below) */}
-            <View ref={playerShellRef} style={styles.playerShell}>
-              {/* 16:9 VIDEO VIEWPORT — Controls are NEVER overlaid here */}
+          <ScrollView
+            style={styles.modalScroll}
+            contentContainerStyle={styles.modalScrollContent}
+            showsVerticalScrollIndicator={false}
+          >
+            {/* Dark Video Player Card (16:9 Viewport + Docked Control Bar Below) */}
+            <View ref={playerShellRef} style={styles.playerCard}>
+              {/* 16:9 VIDEO VIEWPORT — Controls are NEVER overlaid on top of captions */}
               <View style={styles.videoViewport}>
                 {Platform.OS === 'web' ? (
-                  // @ts-ignore - HTML5 <video> element for Expo Web
+                  // @ts-ignore - HTML5 <video> matching https://carebridge-eight-psi.vercel.app/
                   <video
-                    ref={videoRef}
-                    key={`${activeVideoUrl}-${reloadKey}`}
-                    src={activeVideoUrl}
+                    ref={webVideoRef}
+                    key={`${activeWebUrl}-${reloadKey}`}
                     preload="auto"
                     playsInline
                     muted={isMuted}
-                    crossOrigin={isExternal ? 'anonymous' : undefined}
+                    poster={activePosterUrl}
+                    crossOrigin={isExternalWebUrl ? 'anonymous' : undefined}
+                    aria-label={GUIDE_VIDEO_CONFIG.title}
                     style={styles.webVideoElement}
                     onClick={handleTogglePlay}
                     onLoadedMetadata={(e: any) => {
@@ -404,6 +588,7 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
                     }}
                     onPlay={() => {
                       setIsPlaying(true);
+                      setHasStarted(true);
                       setVideoError(null);
                     }}
                     onPause={() => setIsPlaying(false)}
@@ -411,60 +596,87 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
                     onWaiting={() => setIsBuffering(true)}
                     onCanPlay={() => setIsBuffering(false)}
                     onError={() => {
-                      setIsPlaying(false);
                       setIsBuffering(false);
+                      // If local `/media/carebridge-how-to-use.mp4` fails on a static host without media,
+                      // seamlessly fall back to the official CareBridge CDN MP4 stream
+                      if (
+                        !overrideWebUrl &&
+                        activeWebUrl === GUIDE_VIDEO_CONFIG.videoUrl &&
+                        GUIDE_VIDEO_CONFIG.remoteVideoUrl
+                      ) {
+                        setOverrideWebUrl(GUIDE_VIDEO_CONFIG.remoteVideoUrl);
+                        setReloadKey((k) => k + 1);
+                        return;
+                      }
+                      setIsPlaying(false);
                       setVideoError(
-                        'We could not load the walkthrough video right now. Please check your connection or tap Retry Video.'
+                        'Unable to load the walkthrough video right now. Please tap Retry Video.'
                       );
                     }}
                   >
-                    {!isExternal && GUIDE_VIDEO_CONFIG.captionsUrl ? (
-                      // @ts-ignore - HTML5 <track> element for synchronized WebVTT captions
+                    {/* @ts-ignore */}
+                    <source src={activeWebUrl} type="video/mp4" />
+                    {!isExternalWebUrl && GUIDE_VIDEO_CONFIG.captionsUrl ? (
+                      // @ts-ignore
                       <track
                         kind="captions"
                         src={GUIDE_VIDEO_CONFIG.captionsUrl}
                         srcLang="en"
-                        label="English"
+                        label="English captions"
                         default
                       />
                     ) : null}
                   </video>
-                ) : (
-                  // Native Mobile 16:9 Interactive Stage Viewport
+                ) : visible ? (
+                  <NativeGuideVideoStage
+                    key={`native-${reloadKey}`}
+                    source={nativeSource}
+                    isMuted={isMuted}
+                    hasStarted={hasStarted}
+                    onControlsReady={handleNativeControlsReady}
+                    onTimeUpdate={handleNativeTimeUpdate}
+                    onDurationLoaded={handleNativeDurationLoaded}
+                    onPlayingChange={handleNativePlayingChange}
+                    onBufferingChange={setIsBuffering}
+                    onError={handleNativeError}
+                    onFirstFrame={handleNativeFirstFrame}
+                  />
+                ) : null}
+
+                {/* Centered Teal Play Overlay Button (shown over poster before playback starts) */}
+                {!hasStarted && !isPlaying && !videoError && (
                   <TouchableOpacity
-                    style={styles.nativeViewportCard}
-                    activeOpacity={0.92}
+                    style={styles.centerPlayOverlay}
                     onPress={handleTogglePlay}
+                    activeOpacity={0.88}
+                    accessibilityRole="button"
+                    accessibilityLabel="Play guide video"
                   >
-                    <View style={styles.nativeStagePill}>
-                      <Sparkles size={12} color="#2DD4BF" />
-                      <Text style={styles.nativeStagePillText}>
-                        STAGE {activeChapter.id} OF {GUIDE_VIDEO_CONFIG.chapters.length}
-                      </Text>
+                    <View style={styles.centerPlayCircle}>
+                      <Play size={28} color="#FFFFFF" fill="#FFFFFF" style={{ marginLeft: 3 }} />
                     </View>
-                    <Text style={styles.nativeStageTitle} numberOfLines={2}>
-                      {activeChapter.title}
-                    </Text>
-                    {!isPlaying && (
-                      <View style={styles.playPulseCircle}>
-                        <Play size={28} color="#FFFFFF" fill="#FFFFFF" style={{ marginLeft: 3 }} />
-                      </View>
-                    )}
-                    <Text style={styles.nativeStageHint}>
-                      {isPlaying ? 'Tap viewport to pause' : 'Tap to play interactive walkthrough'}
-                    </Text>
                   </TouchableOpacity>
                 )}
 
-                {/* Buffering Spinner (non-error) */}
+                {/* Tap-to-pause transparent overlay during native playback */}
+                {Platform.OS !== 'web' && hasStarted && !videoError && (
+                  <TouchableOpacity
+                    style={styles.nativeTapOverlay}
+                    activeOpacity={1}
+                    onPress={handleTogglePlay}
+                    accessibilityLabel={isPlaying ? 'Pause video' : 'Play video'}
+                  />
+                )}
+
+                {/* Buffering Indicator */}
                 {isBuffering && !videoError && (
                   <View style={styles.bufferingOverlay} pointerEvents="none">
                     <ActivityIndicator size="large" color="#2DD4BF" />
                   </View>
                 )}
 
-                {/* Synchronized Captions Overlay at bottom of 16:9 frame — ZERO overlap with docked controls */}
-                {showCaptions && !videoError && Boolean(activeCaptionText) && (
+                {/* Synchronized Captions Pill near bottom of 16:9 viewport (ZERO overlap with docked controls) */}
+                {showCaptions && !videoError && (hasStarted || currentTime > 0) && Boolean(activeCaptionText) && (
                   <View style={styles.captionOverlayWrap} pointerEvents="none">
                     <View style={styles.captionPill}>
                       <Text style={styles.captionOverlayText}>{activeCaptionText}</Text>
@@ -476,44 +688,30 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
                 {videoError && (
                   <View style={styles.errorOverlay}>
                     <View style={styles.errorIconCircle}>
-                      <AlertTriangle size={24} color="#F87171" />
+                      <AlertTriangle size={22} color="#F87171" />
                     </View>
                     <Text style={styles.errorTitle}>Video Unavailable</Text>
                     <Text style={styles.errorDesc}>{videoError}</Text>
-                    <View style={styles.errorActionsRow}>
-                      <TouchableOpacity
-                        style={styles.retryBtn}
-                        onPress={handleRetryVideo}
-                        activeOpacity={0.85}
-                        accessibilityRole="button"
-                        accessibilityLabel="Retry Video"
-                      >
-                        <RotateCcw size={15} color="#FFFFFF" />
-                        <Text style={styles.retryBtnText}>Retry Video</Text>
-                      </TouchableOpacity>
-
-                      {GUIDE_VIDEO_CONFIG.backupVideoUrl &&
-                        activeVideoUrl !== GUIDE_VIDEO_CONFIG.backupVideoUrl && (
-                          <TouchableOpacity
-                            style={styles.backupBtn}
-                            onPress={handleUseBackupStream}
-                            activeOpacity={0.85}
-                          >
-                            <ExternalLink size={14} color="#2DD4BF" />
-                            <Text style={styles.backupBtnText}>Try Backup Stream</Text>
-                          </TouchableOpacity>
-                        )}
-                    </View>
+                    <TouchableOpacity
+                      style={styles.retryBtn}
+                      onPress={handleRetryVideo}
+                      activeOpacity={0.85}
+                      accessibilityRole="button"
+                      accessibilityLabel="Retry Video"
+                    >
+                      <RotateCcw size={15} color="#FFFFFF" />
+                      <Text style={styles.retryBtnText}>Retry Video</Text>
+                    </TouchableOpacity>
                   </View>
                 )}
               </View>
 
               {/* DOCKED PLAYBACK CONTROL BAR — Cleanly BELOW the 16:9 viewport */}
               <View style={styles.dockedControlBar}>
-                {/* Seek Slider Row */}
+                {/* Full-Width Seek Slider */}
                 <View style={styles.seekSliderRow}>
                   {Platform.OS === 'web' ? (
-                    // @ts-ignore - HTML5 range scrubber for smooth desktop/mobile-web seeking
+                    // @ts-ignore
                     <input
                       type="range"
                       aria-label="Seek video timeline"
@@ -527,7 +725,7 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
                       }}
                       style={{
                         width: '100%',
-                        accentColor: '#14B8A6',
+                        accentColor: '#2DD4BF',
                         cursor: 'pointer',
                         height: 6,
                         margin: 0,
@@ -558,9 +756,8 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
                   )}
                 </View>
 
-                {/* Controls Buttons Row */}
+                {/* Controls Row: Play/Pause, Mute, Time on Left; CC & Fullscreen on Right */}
                 <View style={styles.controlButtonsRow}>
-                  {/* Left: Play/Pause, Mute/Unmute, Elapsed / Total Time */}
                   <View style={styles.controlsLeftGroup}>
                     <TouchableOpacity
                       style={styles.controlIconBtn}
@@ -570,9 +767,9 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
                       accessibilityLabel={isPlaying ? 'Pause video' : 'Play video'}
                     >
                       {isPlaying ? (
-                        <Pause size={16} color="#FFFFFF" fill="#FFFFFF" />
+                        <Pause size={15} color="#FFFFFF" />
                       ) : (
-                        <Play size={16} color="#FFFFFF" fill="#FFFFFF" style={{ marginLeft: 1 }} />
+                        <Play size={15} color="#FFFFFF" fill="#FFFFFF" style={{ marginLeft: 1 }} />
                       )}
                     </TouchableOpacity>
 
@@ -597,7 +794,6 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
                     </Text>
                   </View>
 
-                  {/* Right: CC Toggle, Fullscreen */}
                   <View style={styles.controlsRightGroup}>
                     <TouchableOpacity
                       style={[
@@ -607,16 +803,16 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
                       onPress={() => setShowCaptions((prev) => !prev)}
                       activeOpacity={0.75}
                       accessibilityRole="button"
-                      accessibilityLabel={showCaptions ? 'Turn captions off' : 'Turn captions on'}
+                      accessibilityLabel={showCaptions ? 'Disable captions' : 'Enable captions'}
                     >
-                      <Subtitles size={14} color={showCaptions ? '#2DD4BF' : '#94A3B8'} />
+                      <Subtitles size={14} color={showCaptions ? '#FFFFFF' : '#94A3B8'} />
                       <Text
                         style={[
                           styles.ccToggleText,
                           showCaptions ? styles.ccToggleTextActive : null,
                         ]}
                       >
-                        CC {showCaptions ? 'On' : 'Off'}
+                        CC
                       </Text>
                     </TouchableOpacity>
 
@@ -625,7 +821,7 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
                       onPress={handleFullscreen}
                       activeOpacity={0.75}
                       accessibilityRole="button"
-                      accessibilityLabel={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                      accessibilityLabel={isFullscreen ? 'Exit full screen' : 'Enter full screen'}
                     >
                       {isFullscreen ? (
                         <Minimize2 size={15} color="#E2E8F0" />
@@ -638,111 +834,109 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
               </View>
             </View>
 
-            {/* Step-by-Step Chapters & Text Instructions (Synced with Video Timestamp) */}
+            {/* Step-by-Step Guide & Text Instructions Section (matches CareBridge web) */}
             <View style={styles.chaptersSection}>
               <View style={styles.sectionHeaderRow}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                  <BookOpen size={18} color="#0D9488" />
-                  <Text style={styles.sectionHeading}>Step-by-Step Guide Chapters</Text>
+                <View style={styles.sectionHeadingLeft}>
+                  <BookOpen size={17} color="#0D9488" />
+                  <Text style={styles.sectionHeading}>Step-by-Step Guide & Text Instructions</Text>
                 </View>
-                <Text style={styles.stepCounterText}>
-                  Step {activeChapterIndex + 1} of {GUIDE_VIDEO_CONFIG.chapters.length}
-                </Text>
+                <TouchableOpacity
+                  onPress={() => setShowInstructions((prev) => !prev)}
+                  activeOpacity={0.7}
+                >
+                  <Text style={styles.toggleInstructionsText}>
+                    {showInstructions ? 'Hide text instructions' : 'Show text instructions'}
+                  </Text>
+                </TouchableOpacity>
               </View>
 
-              <Text style={styles.chaptersIntro}>
-                Tap any step below to jump directly to that timestamp in the walkthrough:
-              </Text>
-
-              {/* Horizontal Chapter Jump Chips */}
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                contentContainerStyle={styles.chapterChipsScroll}
-              >
-                {GUIDE_VIDEO_CONFIG.chapters.map((ch, idx) => {
-                  const isActive = idx === activeChapterIndex;
-                  return (
-                    <TouchableOpacity
-                      key={ch.id}
-                      style={[styles.chapterChip, isActive ? styles.chapterChipActive : null]}
-                      onPress={() => handleSelectChapter(idx)}
-                      activeOpacity={0.75}
-                    >
-                      <View
+              {showInstructions && (
+                <View style={styles.chapterCardsGrid}>
+                  {GUIDE_VIDEO_CONFIG.chapters.map((chapter: GuideVideoChapter, idx: number) => {
+                    const isActive = idx === activeChapterIndex;
+                    const roleStyle = getRoleBadgeStyles(chapter.role);
+                    return (
+                      <TouchableOpacity
+                        key={chapter.id}
                         style={[
-                          styles.chapterNumberCircle,
-                          isActive ? styles.chapterNumberCircleActive : null,
+                          styles.chapterCard,
+                          isWideLayout ? styles.chapterCardTwoCol : styles.chapterCardFull,
+                          isActive ? styles.chapterCardActive : null,
                         ]}
+                        onPress={() => handleSelectChapter(idx)}
+                        activeOpacity={0.82}
                       >
-                        <Text
-                          style={[
-                            styles.chapterNumberText,
-                            isActive ? styles.chapterNumberTextActive : null,
-                          ]}
-                        >
-                          {ch.id}
-                        </Text>
-                      </View>
-                      <Text
-                        style={[
-                          styles.chapterChipText,
-                          isActive ? styles.chapterChipTextActive : null,
-                        ]}
-                      >
-                        {ch.title}
-                      </Text>
-                      <Text style={[styles.chipTime, isActive ? styles.chipTimeActive : null]}>
-                        {ch.timestamp}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </ScrollView>
+                        <View style={styles.chapterCardTopRow}>
+                          <View
+                            style={[
+                              styles.chapterStepBadge,
+                              isActive ? styles.chapterStepBadgeActive : null,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.chapterStepBadgeText,
+                                isActive ? styles.chapterStepBadgeTextActive : null,
+                              ]}
+                            >
+                              {chapter.id}
+                            </Text>
+                          </View>
 
-              {/* Active Chapter Details Card */}
-              <View style={styles.activeChapterCard}>
-                <View style={styles.activeChapterHeader}>
-                  <View style={styles.stepIndicatorBadge}>
-                    <Text style={styles.stepIndicatorText}>STEP {activeChapter.id}</Text>
-                  </View>
-                  <TouchableOpacity
-                    style={styles.jumpTimestampPill}
-                    onPress={() => seekTo(activeChapter.seconds, true)}
-                    activeOpacity={0.75}
-                  >
-                    <Play size={10} color="#2DD4BF" fill="#2DD4BF" />
-                    <Text style={styles.activeChapterTime}>Starts at {activeChapter.timestamp}</Text>
-                  </TouchableOpacity>
+                          <View style={styles.chapterCardBodyCol}>
+                            <View style={styles.chapterTitleRoleRow}>
+                              <Text style={styles.chapterCardTitle}>{chapter.title}</Text>
+                              <View
+                                style={[
+                                  styles.chapterRolePill,
+                                  { backgroundColor: roleStyle.bg },
+                                ]}
+                              >
+                                <Text
+                                  style={[
+                                    styles.chapterRolePillText,
+                                    { color: roleStyle.text },
+                                  ]}
+                                >
+                                  {chapter.role}
+                                </Text>
+                              </View>
+                            </View>
+
+                            <Text style={styles.chapterCardSummary}>{chapter.summary}</Text>
+
+                            <View style={styles.jumpToRow}>
+                              <Play size={11} color="#0D9488" fill="#0D9488" />
+                              <Text style={styles.jumpToText}>Jump to {chapter.timestamp}</Text>
+                            </View>
+                          </View>
+                        </View>
+                      </TouchableOpacity>
+                    );
+                  })}
                 </View>
-
-                <Text style={styles.activeChapterTitle}>{activeChapter.title}</Text>
-                <Text style={styles.activeChapterSummary}>{activeChapter.summary}</Text>
-
-                <View style={styles.instructionsList}>
-                  {activeChapter.instructions.map((inst, i) => (
-                    <View key={i} style={styles.instructionItem}>
-                      <CheckCircle2 size={16} color="#0D9488" style={{ marginTop: 2 }} />
-                      <Text style={styles.instructionText}>{inst}</Text>
-                    </View>
-                  ))}
-                </View>
-              </View>
-            </View>
-
-            {/* Need More Assistance Banner */}
-            <View style={styles.helpBanner}>
-              <View style={styles.helpBannerIconCircle}>
-                <HelpCircle size={20} color="#0D9488" />
-              </View>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.helpBannerTitle}>24/7 Central Dispatch Assistance</Text>
-                <Text style={styles.helpBannerDesc}>
-                  Need immediate help creating an emergency case? Dial 108 or contact central coordination.
-                </Text>
-              </View>
+              )}
             </View>
           </ScrollView>
+
+          {/* Footer Bar matching CareBridge Web */}
+          <View style={styles.modalFooter}>
+            <View style={styles.footerLeft}>
+              <CheckCircle2 size={15} color="#0D9488" />
+              <Text style={styles.footerText} numberOfLines={2}>
+                Responsive video & step instructions for desktop and mobile.
+              </Text>
+            </View>
+
+            <TouchableOpacity
+              style={styles.closeGuideBtn}
+              onPress={handleCloseModal}
+              activeOpacity={0.85}
+            >
+              <Text style={styles.closeGuideBtnText}>Close Guide</Text>
+            </TouchableOpacity>
+          </View>
         </View>
       </View>
     </Modal>
@@ -752,103 +946,93 @@ export function GuideVideoModal({ visible, onClose, videoUrl }: GuideVideoModalP
 const styles = StyleSheet.create({
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(15, 23, 42, 0.88)',
+    backgroundColor: 'rgba(15, 23, 42, 0.72)',
     justifyContent: 'center',
     alignItems: 'center',
     padding: Platform.OS === 'web' ? 20 : 10,
   },
   modalContainer: {
     width: '100%',
-    maxWidth: 780,
-    maxHeight: '94%',
-    backgroundColor: '#0F172A',
+    maxWidth: 880,
+    height: Platform.OS === 'web' ? undefined : '90%',
+    maxHeight: '92%',
+    backgroundColor: '#FFFFFF',
     borderRadius: 20,
     overflow: 'hidden',
     borderWidth: 1,
-    borderColor: '#334155',
+    borderColor: '#E2E8F0',
     display: 'flex',
     flexDirection: 'column',
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 12 },
+    shadowOpacity: 0.25,
+    shadowRadius: 24,
+    elevation: 14,
   },
   modalHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 18,
+    paddingHorizontal: 16,
     paddingVertical: 14,
     borderBottomWidth: 1,
-    borderBottomColor: '#1E293B',
-    backgroundColor: '#0F172A',
+    borderBottomColor: '#E2E8F0',
+    backgroundColor: '#FFFFFF',
+    gap: 12,
+  },
+  headerIconBox: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    backgroundColor: '#F0FDFA',
+    borderWidth: 1,
+    borderColor: '#99F6E4',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   modalHeaderTitleCol: {
     flex: 1,
-    marginRight: 12,
-  },
-  badgeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 8,
-    marginBottom: 4,
-  },
-  videoBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: 'rgba(13, 148, 136, 0.15)',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: 'rgba(13, 148, 136, 0.3)',
-  },
-  videoBadgeText: {
-    fontSize: 10,
-    fontWeight: '800',
-    color: '#2DD4BF',
-    letterSpacing: 0.6,
-  },
-  durationText: {
-    fontSize: 11,
-    color: '#94A3B8',
-    fontWeight: '600',
-  },
-  visualOnlyPill: {
-    backgroundColor: '#1E293B',
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 5,
-    borderWidth: 1,
-    borderColor: '#334155',
-  },
-  visualOnlyText: {
-    fontSize: 10,
-    fontWeight: '600',
-    color: '#CBD5E1',
   },
   modalTitle: {
-    fontSize: 16,
-    fontWeight: '700',
-    color: '#F8FAFC',
+    fontSize: 15.5,
+    fontWeight: '800',
+    color: '#0F172A',
+  },
+  modalSubtitle: {
+    fontSize: 11.5,
+    color: '#64748B',
+    marginTop: 2,
+    lineHeight: 16,
   },
   closeBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: '#1E293B',
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
     alignItems: 'center',
     justifyContent: 'center',
   },
   modalScroll: {
     flex: 1,
+    minHeight: 0,
   },
-  playerShell: {
+  modalScrollContent: {
+    padding: 16,
+    gap: 18,
+  },
+  playerCard: {
     width: '100%',
     backgroundColor: '#020617',
+    borderRadius: 16,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: '#1E293B',
   },
   videoViewport: {
     width: '100%',
     aspectRatio: 16 / 9,
-    backgroundColor: '#020617',
+    backgroundColor: '#000000',
     position: 'relative',
     overflow: 'hidden',
     justifyContent: 'center',
@@ -860,57 +1044,51 @@ const styles = StyleSheet.create({
     backgroundColor: '#000000',
     objectFit: 'contain',
     display: 'block',
+    cursor: 'pointer',
   } as any,
-  nativeViewportCard: {
+  nativeVideoFill: {
     width: '100%',
     height: '100%',
-    backgroundColor: '#020617',
+    backgroundColor: '#000000',
+  },
+  posterImage: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    width: '100%',
+    height: '100%',
+  },
+  centerPlayOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 20,
-    paddingBottom: 46,
-    gap: 8,
+    backgroundColor: 'rgba(2, 6, 23, 0.25)',
   },
-  nativeStagePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: 'rgba(13, 148, 136, 0.2)',
-    borderWidth: 1,
-    borderColor: 'rgba(45, 212, 191, 0.35)',
-    paddingHorizontal: 10,
-    paddingVertical: 3,
-    borderRadius: 999,
-  },
-  nativeStagePillText: {
-    fontSize: 10,
-    fontWeight: '800',
-    color: '#2DD4BF',
-    letterSpacing: 0.6,
-  },
-  nativeStageTitle: {
-    fontSize: 16,
-    fontWeight: '800',
-    color: '#F8FAFC',
-    textAlign: 'center',
-  },
-  playPulseCircle: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
+  centerPlayCircle: {
+    width: 62,
+    height: 62,
+    borderRadius: 31,
     backgroundColor: '#0D9488',
     alignItems: 'center',
     justifyContent: 'center',
-    marginVertical: 4,
     shadowColor: '#0D9488',
+    shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.45,
-    shadowRadius: 10,
-    elevation: 6,
+    shadowRadius: 12,
+    elevation: 8,
   },
-  nativeStageHint: {
-    fontSize: 11,
-    color: '#94A3B8',
-    fontWeight: '500',
+  nativeTapOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
   },
   bufferingOverlay: {
     position: 'absolute',
@@ -924,24 +1102,22 @@ const styles = StyleSheet.create({
   },
   captionOverlayWrap: {
     position: 'absolute',
-    left: 12,
-    right: 12,
-    bottom: 10,
+    left: 10,
+    right: 10,
+    bottom: 8,
     alignItems: 'center',
   },
   captionPill: {
-    backgroundColor: 'rgba(2, 6, 23, 0.86)',
-    borderWidth: 1,
-    borderColor: 'rgba(148, 163, 184, 0.28)',
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 8,
-    maxWidth: '94%',
+    backgroundColor: 'rgba(0, 0, 0, 0.82)',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 6,
+    maxWidth: '96%',
   },
   captionOverlayText: {
-    color: '#F8FAFC',
-    fontSize: 12.5,
-    lineHeight: 17,
+    color: '#FFFFFF',
+    fontSize: 12,
+    lineHeight: 16.5,
     fontWeight: '600',
     textAlign: 'center',
   },
@@ -951,17 +1127,17 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     left: 0,
-    backgroundColor: 'rgba(2, 6, 23, 0.94)',
+    backgroundColor: 'rgba(2, 6, 23, 0.92)',
     alignItems: 'center',
     justifyContent: 'center',
     padding: 20,
     gap: 8,
   },
   errorIconCircle: {
-    width: 46,
-    height: 46,
-    borderRadius: 23,
-    backgroundColor: 'rgba(239, 68, 68, 0.15)',
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(239, 68, 68, 0.16)',
     borderWidth: 1,
     borderColor: 'rgba(239, 68, 68, 0.35)',
     alignItems: 'center',
@@ -977,15 +1153,8 @@ const styles = StyleSheet.create({
     color: '#94A3B8',
     textAlign: 'center',
     lineHeight: 17,
-    maxWidth: 380,
+    maxWidth: 360,
     marginBottom: 4,
-  },
-  errorActionsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    justifyContent: 'center',
-    gap: 10,
   },
   retryBtn: {
     flexDirection: 'row',
@@ -1001,30 +1170,12 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#FFFFFF',
   },
-  backupBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: '#1E293B',
-    borderWidth: 1,
-    borderColor: '#334155',
-    paddingHorizontal: 13,
-    paddingVertical: 9,
-    borderRadius: 10,
-  },
-  backupBtnText: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#2DD4BF',
-  },
-  // DOCKED CONTROL BAR (strictly below the 16:9 viewport)
+  // DOCKED PLAYBACK CONTROL BAR (strictly below the 16:9 video frame)
   dockedControlBar: {
-    backgroundColor: '#1E293B',
+    backgroundColor: '#020617',
     borderTopWidth: 1,
-    borderTopColor: '#334155',
-    borderBottomWidth: 1,
-    borderBottomColor: '#334155',
-    paddingHorizontal: 14,
+    borderTopColor: '#1E293B',
+    paddingHorizontal: 12,
     paddingTop: 10,
     paddingBottom: 10,
     gap: 8,
@@ -1040,16 +1191,16 @@ const styles = StyleSheet.create({
   },
   nativeSeekTrackBg: {
     width: '100%',
-    height: 5,
+    height: 4,
     borderRadius: 999,
     backgroundColor: '#334155',
     position: 'relative',
     justifyContent: 'center',
   },
   nativeSeekTrackFill: {
-    height: 5,
+    height: 4,
     borderRadius: 999,
-    backgroundColor: '#14B8A6',
+    backgroundColor: '#2DD4BF',
   },
   nativeSeekThumb: {
     position: 'absolute',
@@ -1058,9 +1209,7 @@ const styles = StyleSheet.create({
     borderRadius: 7,
     backgroundColor: '#2DD4BF',
     marginLeft: -6,
-    top: -4,
-    borderWidth: 2,
-    borderColor: '#0F172A',
+    top: -4.5,
   },
   controlButtonsRow: {
     flexDirection: 'row',
@@ -1079,19 +1228,18 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   controlIconBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 9,
-    backgroundColor: '#0F172A',
-    borderWidth: 1,
-    borderColor: '#334155',
+    width: 32,
+    height: 32,
+    borderRadius: 8,
+    backgroundColor: '#1E293B',
     alignItems: 'center',
     justifyContent: 'center',
   },
   timeReadout: {
     fontSize: 12,
-    fontWeight: '700',
-    color: '#E2E8F0',
+    fontWeight: '600',
+    color: '#CBD5E1',
+    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
     fontVariant: ['tabular-nums'],
     marginLeft: 2,
   },
@@ -1102,16 +1250,13 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    height: 34,
+    height: 32,
     paddingHorizontal: 10,
-    borderRadius: 9,
-    backgroundColor: '#0F172A',
-    borderWidth: 1,
-    borderColor: '#334155',
+    borderRadius: 8,
+    backgroundColor: '#1E293B',
   },
   ccToggleBtnActive: {
-    backgroundColor: 'rgba(13, 148, 136, 0.2)',
-    borderColor: '#0D9488',
+    backgroundColor: '#14B8A6',
   },
   ccToggleText: {
     fontSize: 12,
@@ -1119,188 +1264,156 @@ const styles = StyleSheet.create({
     color: '#94A3B8',
   },
   ccToggleTextActive: {
-    color: '#2DD4BF',
+    color: '#FFFFFF',
   },
+  // STEP-BY-STEP CHAPTER CARDS (clean light CareBridge web styling)
   chaptersSection: {
-    padding: 16,
+    gap: 12,
   },
   sectionHeaderRow: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 6,
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  sectionHeadingLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
   },
   sectionHeading: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: '#F8FAFC',
-  },
-  stepCounterText: {
-    fontSize: 12,
-    color: '#94A3B8',
-    fontWeight: '600',
-  },
-  chaptersIntro: {
-    fontSize: 12,
-    color: '#94A3B8',
-    marginBottom: 12,
-    lineHeight: 17,
-  },
-  chapterChipsScroll: {
-    gap: 8,
-    paddingBottom: 12,
-  },
-  chapterChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#1E293B',
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-    borderRadius: 10,
-    gap: 8,
-    borderWidth: 1,
-    borderColor: '#334155',
-  },
-  chapterChipActive: {
-    backgroundColor: '#0D9488',
-    borderColor: '#14B8A6',
-  },
-  chapterNumberCircle: {
-    width: 20,
-    height: 20,
-    borderRadius: 10,
-    backgroundColor: '#334155',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  chapterNumberCircleActive: {
-    backgroundColor: '#FFFFFF',
-  },
-  chapterNumberText: {
-    fontSize: 11,
+    fontSize: 14.5,
     fontWeight: '800',
-    color: '#94A3B8',
+    color: '#0F172A',
   },
-  chapterNumberTextActive: {
+  toggleInstructionsText: {
+    fontSize: 12,
+    fontWeight: '700',
     color: '#0D9488',
   },
-  chapterChipText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: '#E2E8F0',
+  chapterCardsGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
   },
-  chapterChipTextActive: {
-    color: '#FFFFFF',
-    fontWeight: '700',
-  },
-  chipTime: {
-    fontSize: 10,
-    color: '#64748B',
-    fontWeight: '600',
-  },
-  chipTimeActive: {
-    color: '#CCFBF1',
-  },
-  activeChapterCard: {
-    backgroundColor: '#1E293B',
+  chapterCard: {
+    backgroundColor: '#FFFFFF',
     borderRadius: 14,
-    padding: 16,
+    padding: 13,
     borderWidth: 1,
-    borderColor: '#334155',
-    marginTop: 4,
+    borderColor: '#E2E8F0',
   },
-  activeChapterHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 8,
+  chapterCardFull: {
+    width: '100%',
   },
-  stepIndicatorBadge: {
-    backgroundColor: 'rgba(13, 148, 136, 0.2)',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
+  chapterCardTwoCol: {
+    width: '48.8%',
   },
-  stepIndicatorText: {
-    fontSize: 11,
-    fontWeight: '800',
-    color: '#2DD4BF',
-    letterSpacing: 0.6,
+  chapterCardActive: {
+    backgroundColor: '#F0FDFA',
+    borderColor: '#5EEAD4',
+    borderWidth: 1.5,
   },
-  jumpTimestampPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: '#0F172A',
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 6,
-    borderWidth: 1,
-    borderColor: '#334155',
-  },
-  activeChapterTime: {
-    fontSize: 11,
-    color: '#CBD5E1',
-    fontWeight: '600',
-  },
-  activeChapterTitle: {
-    fontSize: 16,
-    fontWeight: '800',
-    color: '#FFFFFF',
-    marginBottom: 4,
-  },
-  activeChapterSummary: {
-    fontSize: 13,
-    color: '#94A3B8',
-    lineHeight: 18,
-    marginBottom: 12,
-  },
-  instructionsList: {
-    gap: 8,
-    borderTopWidth: 1,
-    borderTopColor: '#334155',
-    paddingTop: 12,
-  },
-  instructionItem: {
+  chapterCardTopRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',
     gap: 10,
   },
-  instructionText: {
-    flex: 1,
-    fontSize: 13,
-    color: '#E2E8F0',
-    lineHeight: 19,
-  },
-  helpBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    margin: 16,
-    marginTop: 4,
-    padding: 14,
-    backgroundColor: 'rgba(13, 148, 136, 0.1)',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: 'rgba(13, 148, 136, 0.25)',
-  },
-  helpBannerIconCircle: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    backgroundColor: 'rgba(13, 148, 136, 0.2)',
+  chapterStepBadge: {
+    width: 26,
+    height: 26,
+    borderRadius: 8,
+    backgroundColor: '#F1F5F9',
     alignItems: 'center',
     justifyContent: 'center',
+    marginTop: 1,
   },
-  helpBannerTitle: {
+  chapterStepBadgeActive: {
+    backgroundColor: '#0D9488',
+  },
+  chapterStepBadgeText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#475569',
+  },
+  chapterStepBadgeTextActive: {
+    color: '#FFFFFF',
+  },
+  chapterCardBodyCol: {
+    flex: 1,
+    gap: 5,
+  },
+  chapterTitleRoleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  chapterCardTitle: {
+    fontSize: 13.5,
+    fontWeight: '800',
+    color: '#0F172A',
+    flexShrink: 1,
+  },
+  chapterRolePill: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  chapterRolePillText: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  chapterCardSummary: {
+    fontSize: 12,
+    color: '#475569',
+    lineHeight: 17,
+  },
+  jumpToRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    marginTop: 2,
+  },
+  jumpToText: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#0D9488',
+  },
+  modalFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    backgroundColor: '#F8FAFC',
+    borderTopWidth: 1,
+    borderTopColor: '#E2E8F0',
+    gap: 12,
+  },
+  footerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    flex: 1,
+  },
+  footerText: {
+    fontSize: 11.5,
+    color: '#64748B',
+    fontWeight: '500',
+    flex: 1,
+  },
+  closeGuideBtn: {
+    backgroundColor: '#0D9488',
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    borderRadius: 10,
+  },
+  closeGuideBtnText: {
     fontSize: 13,
     fontWeight: '700',
-    color: '#2DD4BF',
-  },
-  helpBannerDesc: {
-    fontSize: 11,
-    color: '#94A3B8',
-    marginTop: 2,
-    lineHeight: 16,
+    color: '#FFFFFF',
   },
 });
